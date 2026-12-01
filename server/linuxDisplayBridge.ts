@@ -1235,6 +1235,17 @@ export class LinuxAppSession {
 
     if (baseBin === 'firefox' || baseBin === 'firefox-esr') {
       if (!extraNewWindow) {
+        // PRELAUNCH_LOCK_GUARD: kill orphan browser holding this profile & remove stale Singleton* locks so Chrome/Firefox never open-and-close!
+        if (this.desktopDataRoot) {
+          const appProf = path.join(this.desktopDataRoot, "app-profiles", this.appId);
+          try {
+            spawnSync("pkill", ["-9", "-f", appProf], { stdio: "ignore", timeout: 1500 });
+            for (const lf of ["SingletonLock", "SingletonCookie", "SingletonSocket", ".parentlock", "lock"]) {
+              const lp = path.join(appProf, lf);
+              if (fs.existsSync(lp)) try { fs.unlinkSync(lp); } catch {}
+            }
+          } catch {}
+        }
         // Prevent Firefox from silently exiting with code 0 after an unclean shutdown/reboot
         for (const stale of ['.startup-incomplete', '.parentlock', 'lock']) {
           try {
@@ -2376,6 +2387,7 @@ export class LinuxDisplayBridge {
       const cleanupDirs: string[] = [];
       if (desktopHomeDir && fs.existsSync(desktopHomeDir)) {
         cleanupDirs.push(
+          path.join(desktopHomeDir, 'app-profiles'),
           path.join(desktopHomeDir, '.config', 'google-chrome'),
           path.join(desktopHomeDir, '.config', 'chromium'),
           path.join(desktopHomeDir, '.config', 'BraveSoftware'),
