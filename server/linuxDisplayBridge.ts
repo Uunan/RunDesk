@@ -1102,6 +1102,13 @@ export class LinuxAppSession {
         this.height = dims.height;
       }
       this.resizeViewCapture(v, dims.width, dims.height);
+      if (v.webrtcProc?.stdin?.writable) {
+        try {
+          v.webrtcProc.stdin.write(
+            JSON.stringify({ type: 'resize', width: dims.width, height: dims.height }) + '\n'
+          );
+        } catch {}
+      }
       for (const sub of v.subscribers) {
         sub.onEvent({
           type: 'view_geometry',
@@ -2029,6 +2036,7 @@ export class LinuxAppSession {
   private destroyView(view: ViewStream): void {
     this.views.delete(view.viewId);
     if (view.resizeTimer) clearTimeout(view.resizeTimer);
+    this.stopWebRtc(view.viewId);
     if (view.streamerProc) {
       try {
         view.streamerProc.kill('SIGTERM');
@@ -2036,6 +2044,24 @@ export class LinuxAppSession {
       view.streamerProc = null;
     }
     view.subscribers.clear();
+  }
+
+  public pauseViewStreamer(viewId = 'main'): void {
+    const view = this.views.get(viewId || 'main');
+    if (view && view.streamerMode === 'xdamage' && view.streamerProc?.stdin?.writable) {
+      try {
+        view.streamerProc.stdin.write(JSON.stringify({ type: 'pause' }) + '\n');
+      } catch {}
+    }
+  }
+
+  public resumeViewStreamer(viewId = 'main'): void {
+    const view = this.views.get(viewId || 'main');
+    if (view && view.streamerMode === 'xdamage' && view.streamerProc?.stdin?.writable) {
+      try {
+        view.streamerProc.stdin.write(JSON.stringify({ type: 'resume' }) + '\n');
+      } catch {}
+    }
   }
 
   public requestRefresh(viewId = 'main'): void {
@@ -2095,21 +2121,32 @@ export class LinuxAppSession {
     } catch {}
   }
 
-  public startWebRtc(viewId: string, bitrateKbps = 3000): void {
+  public startWebRtc(
+    viewId: string,
+    bitrateKbps = 3200,
+    mode = 'webrtc-x264',
+    includeAudio = false
+  ): void {
     const view = this.views.get(viewId);
     if (!view || this.closed) return;
     this.stopWebRtc(viewId);
-    const scriptPath = resolveHelperPath("gst_webrtc.py");
+    if (mode === 'mjpeg-baseline' || mode === 'mjpeg') {
+      this.resumeViewStreamer(viewId);
+      return;
+    }
+    const scriptPath = resolveHelperPath('gst_webrtc.py');
     if (!fs.existsSync(scriptPath)) {
       for (const sub of view.subscribers) {
-        sub.onEvent({ type: "webrtc_error", error: "gst_webrtc.py not found" });
+        sub.onEvent({ type: 'webrtc_error', error: 'gst_webrtc.py not found' });
       }
       return;
     }
+    const isBinaryMode =
+      mode === 'mse-fmp4' || mode === 'webcodecs-h264' || mode === 'webcodecs-h264-444';
     const proc = spawn(
-      "python3",
+      'python3',
       [
-        "-u",
+        '-u',
         scriptPath,
         this.displayStr,
         String(view.width),
@@ -2118,39 +2155,92 @@ export class LinuxAppSession {
         String(bitrateKbps),
         String(view.offsetX),
         String(view.offsetY),
+        mode,
+        includeAudio && this.pulseSinkName ? this.pulseSinkName : '',
       ],
-      { env: this.baseEnv, stdio: ["pipe", "pipe", "pipe"] }
+      { env: this.baseEnv, stdio: ['pipe', 'pipe', 'pipe'] }
     );
     view.webrtcProc = proc;
-    view.webrtcBuf = "";
-    proc.stdin?.on("error", () => {});
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      view.webrtcBuf = (view.webrtcBuf || "") + chunk.toString("utf-8");
-      let nl: number;
-      while ((nl = view.webrtcBuf.indexOf("\n")) !== -1) {
-        const line = view.webrtcBuf.slice(0, nl).trim();
-        view.webrtcBuf = view.webrtcBuf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          const ev = JSON.parse(line);
-          for (const sub of view.subscribers) sub.onEvent(ev);
-        } catch {}
-      }
+    view.webrtcBuf = '';
+    proc.stdin?.on('error', () => {});
+    proc.stderr?.on('data', (err: Buffer) => {
+      const msg = err.toString('utf-8').trim();
+      if (msg) console.error(`[gst_webrtc ${this.displayStr}/${view.viewId}]`, msg);
     });
-    proc.on("exit", () => {
-      if (view.webrtcProc === proc) view.webrtcProc = null;
+
+    if (isBinaryMode) {
+      this.pauseViewStreamer(viewId);
+      let accChunks: Buffer[] = [];
+      let accLen = 0;
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (this.closed || !this.views.has(view.viewId) || view.webrtcProc !== proc) return;
+        if (chunk.length === 0) return;
+        let acc = accChunks.length === 0 ? chunk : Buffer.concat([...accChunks, chunk], accLen + chunk.length);
+        accChunks = [];
+        accLen = 0;
+        while (acc.length >= 4) {
+          const frameLen = acc.readUInt32BE(0);
+          if (frameLen <= 0 || frameLen > 6 * 1024 * 1024) {
+            acc = Buffer.alloc(0);
+            break;
+          }
+          if (acc.length < 4 + frameLen) break;
+          const pkt = Buffer.from(acc.subarray(4, 4 + frameLen));
+          acc = acc.subarray(4 + frameLen);
+          for (const sub of view.subscribers) {
+            sub.onVideoFrame(pkt);
+          }
+        }
+        if (acc.length > 0) {
+          accChunks = [acc];
+          accLen = acc.length;
+        }
+      });
+    } else {
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (view.webrtcProc !== proc) return;
+        view.webrtcBuf = (view.webrtcBuf || '') + chunk.toString('utf-8');
+        let nl: number;
+        while ((nl = view.webrtcBuf.indexOf('\n')) !== -1) {
+          const line = view.webrtcBuf.slice(0, nl).trim();
+          view.webrtcBuf = view.webrtcBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev.type === 'dc_input' && ev.payload && typeof ev.payload === 'object') {
+              this.sendInput(ev.payload, viewId);
+              continue;
+            }
+            for (const sub of view.subscribers) sub.onEvent(ev);
+          } catch {}
+        }
+      });
+    }
+
+    proc.on('exit', () => {
+      if (view.webrtcProc === proc) {
+        view.webrtcProc = null;
+        this.resumeViewStreamer(viewId);
+      }
     });
   }
 
   public stopWebRtc(viewId: string): void {
     const view = this.views.get(viewId);
-    if (!view?.webrtcProc) return;
+    if (!view) return;
+    if (!view.webrtcProc) {
+      this.resumeViewStreamer(viewId);
+      return;
+    }
     const proc = view.webrtcProc;
     view.webrtcProc = null;
     try {
-      if (proc.stdin?.writable) proc.stdin.write(JSON.stringify({ type: "stop" }) + "\n");
+      if (proc.stdin?.writable) proc.stdin.write(JSON.stringify({ type: 'stop' }) + '\n');
     } catch {}
-    try { proc.kill("SIGTERM"); } catch {}
+    try {
+      proc.kill('SIGTERM');
+    } catch {}
+    this.resumeViewStreamer(viewId);
   }
 
   public handleWebRtcSignal(viewId: string, msg: Record<string, unknown>): void {
@@ -2158,11 +2248,11 @@ export class LinuxAppSession {
     const proc = view?.webrtcProc;
     if (!proc?.stdin?.writable) return;
     try {
-      proc.stdin.write(JSON.stringify(msg) + "\n");
+      proc.stdin.write(JSON.stringify(msg) + '\n');
     } catch {}
   }
 
-    public resizeView(viewId: string, width: number, height: number): void {
+  public resizeView(viewId: string, width: number, height: number): void {
     if (this.closed) return;
     const view = this.views.get(viewId || 'main');
     if (!view) return;
@@ -2177,6 +2267,13 @@ export class LinuxAppSession {
     }
     this.sendInput({ type: 'resize', width: dims.width, height: dims.height }, view.viewId);
     this.resizeViewCapture(view, dims.width, dims.height);
+    if (view.webrtcProc?.stdin?.writable) {
+      try {
+        view.webrtcProc.stdin.write(
+          JSON.stringify({ type: 'resize', width: dims.width, height: dims.height }) + '\n'
+        );
+      } catch {}
+    }
   }
 
   public focusView(viewId: string): void {

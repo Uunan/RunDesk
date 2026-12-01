@@ -2921,6 +2921,7 @@ export default function App() {
                       externalDropHighlighted={externalDropTarget === `linux-app:${win.appSessionId}`}
                       scrollSensitivity={meta.preferences.stream?.scrollSensitivity ?? 1.0}
                       smoothBuffer={Boolean(meta.preferences.stream?.smoothBuffer)}
+                      streamEngine={meta.preferences.stream?.streamEngine}
                       pingMs={pingMs}
                       onVfsChanged={refreshVfs}
                       onClipboardSync={syncClipboardAcrossDesktop}

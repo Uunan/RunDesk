@@ -800,6 +800,49 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                 })}
               </div>
 
+              {/* Stream Engine Selection (Winner Architecture + Expert Overrides) */}
+              <div className="rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border)] p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium flex items-center">
+                    Uzak Uygulama Akış Motoru
+                    <InfoTip text="Yerel Linux uygulamalarının (Chrome, VS Code, GIMP) görüntü aktarım motoru. WebRTC Ultra (t8) 59 FPS / 17.7ms p95 akıcılık ve en düşük WebRTC gecikmesi sağlar; WebRTC Eco (t8b) boşta CPU'yu düşürür; WebCodecs 4:4:4 HTTPS üzerinde %97 1px netlik verir." />
+                  </span>
+                  <span className="text-[10px] font-mono text-[var(--os-text-subtle)]">
+                    {(stream.streamEngine || 'webrtc-hybrid') === 'webrtc-hybrid'
+                      ? 'Önerilen (t8 • 59 FPS)'
+                      : stream.streamEngine}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { id: 'webrtc-hybrid', label: 'WebRTC Ultra', tag: '59 FPS • Önerilen' },
+                      { id: 'webrtc-hybrid-gate', label: 'WebRTC Eco', tag: '57 FPS • Düşük Idle CPU' },
+                      { id: 'mjpeg-baseline', label: 'Net JPEG 4:4:4', tag: 'Kod / Min. Idle CPU' },
+                      { id: 'webcodecs-h264-444', label: 'WebCodecs 4:4:4', tag: 'HTTPS • %97 Netlik' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (stream.streamEngine || 'webrtc-hybrid') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`stream-engine-${opt.id}`}
+                        onClick={() => updateStream({ streamEngine: opt.id }, false)}
+                        className={`px-2.5 py-2 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'border-[var(--os-accent-bg)] bg-[var(--os-accent-bg)]/12 text-[var(--os-text)]'
+                            : 'border-[var(--os-border)] bg-[var(--os-bg)]/50 text-[var(--os-text-muted)] hover:text-[var(--os-text)]'
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold truncate">{opt.label}</div>
+                        <div className="text-[10px] opacity-75 truncate">{opt.tag}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Dynamic Motion Quality Section */}
               <div className="rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border)] divide-y divide-[var(--os-border)]">
                 <div>

@@ -32,7 +32,7 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '3.1.0';
+export const TAMGA_VERSION = '3.2.0';
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',
@@ -1640,6 +1640,11 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     let lastCongestionAt = 0;
     const unsub = session.subscribeView(viewId, {
       onVideoFrame: (framedPkt, done) => {
+        const pktType = framedPkt[0];
+        if (pktType === 0x05 || pktType === 0x06) {
+          sendBinary(ws, framedPkt, done, undefined, 6 * 1024 * 1024);
+          return;
+        }
         const smooth = session.isSmoothBufferEnabled();
         const maxBuf = smooth ? 1_310_720 : 786_432;
         const buffered = ws.bufferedAmount;
@@ -1691,7 +1696,19 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
         } else if (msg.type === 'focus') {
           session.focusView(viewId);
         } else if (msg.type === 'webrtc_start') {
-          session.startWebRtc(viewId, Number(msg.bitrateKbps) || 3000);
+          session.startWebRtc(
+            viewId,
+            Number(msg.bitrateKbps) || 3200,
+            typeof msg.mode === 'string' ? msg.mode : 'webrtc-x264',
+            Boolean(msg.includeAudio)
+          );
+        } else if (msg.type === 'webrtc_connected') {
+          session.pauseViewStreamer(viewId);
+        } else if (msg.type === 'fallback_resume') {
+          session.resumeViewStreamer(viewId);
+          session.requestRefresh(viewId);
+        } else if (msg.type === 'fallback_pause') {
+          session.pauseViewStreamer(viewId);
         } else if (msg.type === 'webrtc_stop') {
           session.stopWebRtc(viewId);
         } else if (msg.type === 'webrtc_answer' || msg.type === 'webrtc_ice') {

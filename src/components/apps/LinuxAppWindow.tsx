@@ -25,6 +25,7 @@ interface LinuxAppWindowProps {
   externalDropHighlighted?: boolean;
   scrollSensitivity?: number;
   smoothBuffer?: boolean;
+  streamEngine?: StreamEngineMode;
   pingMs?: number;
   onTitleChange?: (title: string) => void;
   onReady?: () => void;
@@ -39,6 +40,42 @@ interface LinuxAppWindowProps {
 const IS_MAC_HOST =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
+export type StreamEngineMode =
+  | 'mjpeg-baseline'
+  | 'mse-fmp4'
+  | 'webrtc-x264'
+  | 'webrtc-x264-damage'
+  | 'webrtc-vp8'
+  | 'webrtc-vp9'
+  | 'webrtc-openh264'
+  | 'webrtc-hybrid'
+  | 'webrtc-hybrid-gate'
+  | 'webcodecs-h264'
+  | 'webcodecs-h264-444';
+
+export const DEFAULT_STREAM_ENGINE: StreamEngineMode = 'webrtc-hybrid';
+
+function getActiveStreamEngine(propEngine?: StreamEngineMode): StreamEngineMode {
+  let chosen: StreamEngineMode = propEngine || DEFAULT_STREAM_ENGINE;
+  if (typeof window !== 'undefined') {
+    try {
+      const sp = new URLSearchParams(window.location.search).get('streamEngine');
+      if (sp) chosen = sp as StreamEngineMode;
+      else {
+        const ls = window.localStorage.getItem('tamga_stream_engine');
+        if (ls) chosen = ls as StreamEngineMode;
+      }
+    } catch {}
+  }
+  if (
+    (chosen === 'webcodecs-h264' || chosen === 'webcodecs-h264-444') &&
+    typeof VideoDecoder !== 'function'
+  ) {
+    return 'webrtc-hybrid';
+  }
+  return chosen;
+}
+
 export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
   sessionId,
   viewId = 'main',
@@ -47,6 +84,7 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
   externalDropHighlighted = false,
   scrollSensitivity = 1.0,
   smoothBuffer = false,
+  streamEngine,
   pingMs = 20,
   onTitleChange,
   onReady,
@@ -61,6 +99,10 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [webrtcActive, setWebrtcActive] = useState(false);
+  const webrtcActiveRef = useRef(false);
+  const [hybridShowCanvas, setHybridShowCanvas] = useState(false);
+  const hybridShowCanvasRef = useRef(false);
+  const dcRef = useRef<RTCDataChannel | null>(null);
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
   const lastPasteShiftRef = useRef(false);
@@ -114,6 +156,13 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       t === 'wheel'
     ) {
       lastUserInputAtRef.current = performance.now();
+    }
+    const dc = dcRef.current;
+    if (dc && dc.readyState === 'open' && t !== 'resize' && t !== 'focus' && t !== 'net_stats') {
+      try {
+        dc.send(JSON.stringify(payload));
+        return;
+      } catch {}
     }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -169,9 +218,25 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
   }, [isFocused, focusInputSink, syncHostClipboardToRemote]);
 
   useEffect(() => {
+    const engineMode = getActiveStreamEngine(streamEngine);
     let closed = false;
     let pc: RTCPeerConnection | null = null;
+    let mseSource: MediaSource | null = null;
+    let mseSb: SourceBuffer | null = null;
+    let mseUrl: string | null = null;
+    let mseQueue: ArrayBuffer[] = [];
+    let mseAppending = false;
+    let wcDecoder: VideoDecoder | null = null;
+    let wcHasKey = false;
+    let hybridTimer: ReturnType<typeof setInterval> | null = null;
+    let hybridSnapExpected = false;
+    let lastVideoFrameAt = 0;
+    let lastFallbackSnapAt = 0;
+    webrtcActiveRef.current = false;
     setWebrtcActive(false);
+    hybridShowCanvasRef.current = false;
+    setHybridShowCanvas(false);
+    dcRef.current = null;
     hasGeometryRef.current = false;
     serverDimsRef.current = { width: 0, height: 0 };
     readyFiredRef.current = false;
@@ -281,6 +346,10 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
           for (const p of slot.patches) {
             ctx.drawImage(p.bitmap, p.rx, p.ry);
           }
+        }
+        if (engineMode === 'webrtc-hybrid' && webrtcActiveRef.current && !hybridShowCanvasRef.current) {
+          hybridShowCanvasRef.current = true;
+          setHybridShowCanvas(true);
         }
         return true;
       }
@@ -557,8 +626,21 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
     };
 
     ws.onopen = () => {
-      if (typeof RTCPeerConnection === "function") {
-        ws.send(JSON.stringify({ type: "webrtc_start", bitrateKbps: 3200 }));
+      if (engineMode === 'mse-fmp4') {
+        const canMse =
+          typeof MediaSource !== 'undefined' &&
+          (MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"') ||
+            MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"') ||
+            MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D401F"'));
+        if (canMse) {
+          ws.send(JSON.stringify({ type: 'webrtc_start', bitrateKbps: 3200, mode: 'mse-fmp4' }));
+        }
+      } else if (engineMode === 'webcodecs-h264' || engineMode === 'webcodecs-h264-444') {
+        if (typeof VideoDecoder === 'function') {
+          ws.send(JSON.stringify({ type: 'webrtc_start', bitrateKbps: 3200, mode: engineMode }));
+        }
+      } else if (engineMode.startsWith('webrtc') && typeof RTCPeerConnection === 'function') {
+        ws.send(JSON.stringify({ type: 'webrtc_start', bitrateKbps: 3200, mode: engineMode }));
       }
       if (pingMsRef.current > 0) {
         sendInput({ type: 'net_stats', rttMs: Math.round(pingMsRef.current) });
@@ -570,14 +652,174 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       }
     };
 
+    const handleMsePacket = (buf: ArrayBuffer) => {
+      if (buf.byteLength < 3 || !videoRef.current || typeof MediaSource === 'undefined') return;
+      const sub = new Uint8Array(buf, 1, 1)[0];
+      const payload = buf.slice(2);
+      if (sub === 0x01) {
+        mseQueue = [];
+        mseAppending = false;
+        if (mseUrl) {
+          try { URL.revokeObjectURL(mseUrl); } catch {}
+          mseUrl = null;
+        }
+        const mime =
+          ['video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="avc1.640028"', 'video/mp4; codecs="avc1.4D401F"'].find((m) =>
+            MediaSource.isTypeSupported(m)
+          ) || '';
+        if (!mime) return;
+        const ms = new MediaSource();
+        mseSource = ms;
+        mseSb = null;
+        mseUrl = URL.createObjectURL(ms);
+        videoRef.current.srcObject = null;
+        videoRef.current.src = mseUrl;
+        videoRef.current.play().catch(() => {});
+        webrtcActiveRef.current = true;
+        setWebrtcActive(true);
+        if (!readyFiredRef.current) {
+          readyFiredRef.current = true;
+          onReadyRef.current?.();
+        }
+        mseQueue.push(payload);
+        ms.addEventListener('sourceopen', () => {
+          if (closed || mseSource !== ms) return;
+          try {
+            const sb = ms.addSourceBuffer(mime);
+            sb.mode = 'segments';
+            mseSb = sb;
+            const pump = () => {
+              if (closed || mseSource !== ms || !mseSb || mseSb.updating) return;
+              const v = videoRef.current;
+              if (v && mseSb.buffered.length > 0) {
+                const start = mseSb.buffered.start(0);
+                const end = mseSb.buffered.end(mseSb.buffered.length - 1);
+                if (end - v.currentTime > 0.085) {
+                  try { v.currentTime = Math.max(start, end - 0.02); } catch {}
+                }
+                if (v.currentTime - start > 5) {
+                  try {
+                    mseSb.remove(0, v.currentTime - 2);
+                    return;
+                  } catch {}
+                }
+              }
+              const next = mseQueue.shift();
+              if (next) {
+                try {
+                  mseAppending = true;
+                  mseSb.appendBuffer(next);
+                } catch {
+                  mseAppending = false;
+                }
+              } else {
+                mseAppending = false;
+              }
+            };
+            sb.addEventListener('updateend', () => {
+              mseAppending = false;
+              pump();
+            });
+            pump();
+          } catch {}
+        });
+        return;
+      }
+      if (sub === 0x02) {
+        if (mseQueue.length > 12) mseQueue.splice(0, mseQueue.length - 4);
+        mseQueue.push(payload);
+        if (mseSb && !mseSb.updating && !mseAppending) {
+          const next = mseQueue.shift();
+          if (next) {
+            try {
+              mseAppending = true;
+              mseSb.appendBuffer(next);
+            } catch {
+              mseAppending = false;
+            }
+          }
+        }
+      }
+    };
+
+    const handleWebCodecsPacket = (buf: ArrayBuffer) => {
+      if (buf.byteLength <= 10 || typeof VideoDecoder !== 'function') return;
+      const dv = new DataView(buf);
+      const isKey = dv.getUint8(1) === 1;
+      const ptsUs = Number(dv.getBigUint64(2, false));
+      const nal = new Uint8Array(buf, 10);
+      if (!wcDecoder) {
+        const is444 = engineMode === 'webcodecs-h264-444';
+        const dec = new VideoDecoder({
+          output: (frame: VideoFrame) => {
+            if (closed) {
+              frame.close();
+              return;
+            }
+            const canvas = canvasRef.current;
+            if (canvas) {
+              if (frame.displayWidth > 0 && frame.displayHeight > 0 && (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight)) {
+                canvas.width = frame.displayWidth;
+                canvas.height = frame.displayHeight;
+                ctxRef.current = null;
+              }
+              const ctx = getCtx(canvas);
+              if (ctx) {
+                ctx.drawImage(frame, 0, 0);
+                if (!readyFiredRef.current) {
+                  readyFiredRef.current = true;
+                  onReadyRef.current?.();
+                }
+              }
+            }
+            frame.close();
+          },
+          error: () => {
+            wcHasKey = false;
+          },
+        });
+        dec.configure({
+          codec: is444 ? 'avc1.F40028' : 'avc1.42E01E',
+          optimizeForLatency: true,
+        });
+        wcDecoder = dec;
+      }
+      if (!wcHasKey && !isKey) return;
+      if (wcDecoder.decodeQueueSize > 2 && !isKey) return;
+      if (isKey) wcHasKey = true;
+      try {
+        wcDecoder.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: ptsUs, data: nal }));
+      } catch {
+        wcHasKey = false;
+      }
+    };
+
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         const buf = ev.data;
         if (buf.byteLength < 2) return;
         const header = new Uint8Array(buf, 0, 1)[0];
+        if (header === 0x05) {
+          handleMsePacket(buf);
+          return;
+        }
+        if (header === 0x06) {
+          handleWebCodecsPacket(buf);
+          return;
+        }
         if (header === 0x01 || header === 0x03 || header === 0x04) {
           pendingAckCount += 1;
           flushAcks();
+          if (webrtcActiveRef.current && engineMode !== 'webrtc-hybrid') {
+            return;
+          }
+          if (webrtcActiveRef.current && engineMode === 'webrtc-hybrid') {
+            if (!hybridSnapExpected) return;
+            hybridSnapExpected = false;
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'fallback_pause' }));
+            }
+          }
         }
         if (header === 0x01) {
           enqueueFullFrame(new Uint8Array(buf, 1));
@@ -592,54 +834,102 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       }
       try {
         const msg = JSON.parse(String(ev.data));
-        if (msg.type === "webrtc_offer" && typeof msg.sdp === "string") {
+        if (msg.type === 'webrtc_offer' && typeof msg.sdp === 'string') {
           (async () => {
             try {
-              if (pc) { try { pc.close(); } catch {} }
-              pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
-              pc.ontrack = (ev) => {
+              if (pc) {
+                try { pc.close(); } catch {}
+              }
+              dcRef.current = null;
+              const conn = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+              pc = conn;
+              conn.ondatachannel = (ev) => {
+                const ch = ev.channel;
+                if (ch.label === 'input') {
+                  ch.onopen = () => { dcRef.current = ch; };
+                  ch.onclose = () => { if (dcRef.current === ch) dcRef.current = null; };
+                  if (ch.readyState === 'open') dcRef.current = ch;
+                }
+              };
+              conn.ontrack = (ev) => {
                 try {
                   const rec = ev.receiver as unknown as { playoutDelayHint?: number; jitterBufferTarget?: number };
-                  if (rec && "playoutDelayHint" in rec) rec.playoutDelayHint = 0;
-                  if (rec && "jitterBufferTarget" in rec) rec.jitterBufferTarget = 0;
+                  const delaySec = engineMode === 'webrtc-x264-damage' ? 0.02 : 0;
+                  const delayMs = engineMode === 'webrtc-x264-damage' ? 20 : 0;
+                  if (rec && 'playoutDelayHint' in rec) rec.playoutDelayHint = delaySec;
+                  if (rec && 'jitterBufferTarget' in rec) rec.jitterBufferTarget = delayMs;
                 } catch {}
-                if (videoRef.current && (ev.streams?.[0] || ev.track)) {
-                  videoRef.current.srcObject = ev.streams?.[0] || new MediaStream([ev.track]);
-                  videoRef.current.play().catch(() => {});
+                const v = videoRef.current;
+                if (v && (ev.streams?.[0] || ev.track)) {
+                  v.src = '';
+                  v.srcObject = ev.streams?.[0] || new MediaStream([ev.track]);
+                  v.play().catch(() => {});
+                  webrtcActiveRef.current = true;
                   setWebrtcActive(true);
+                  hybridShowCanvasRef.current = false;
+                  setHybridShowCanvas(false);
                   if (!readyFiredRef.current) {
                     readyFiredRef.current = true;
                     onReadyRef.current?.();
                   }
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'webrtc_connected' }));
+                  }
+                  if (engineMode === 'webrtc-hybrid' && typeof v.requestVideoFrameCallback === 'function') {
+                    lastVideoFrameAt = performance.now();
+                    const onRvfc = () => {
+                      if (closed || pc !== conn) return;
+                      lastVideoFrameAt = performance.now();
+                      if (hybridShowCanvasRef.current) {
+                        hybridShowCanvasRef.current = false;
+                        setHybridShowCanvas(false);
+                      }
+                      v.requestVideoFrameCallback(onRvfc);
+                    };
+                    v.requestVideoFrameCallback(onRvfc);
+                  }
                 }
               };
-              pc.onicecandidate = (ev) => {
+              conn.onicecandidate = (ev) => {
                 if (ev.candidate && ws.readyState === WebSocket.OPEN) {
                   ws.send(JSON.stringify({
-                    type: "webrtc_ice",
+                    type: 'webrtc_ice',
                     candidate: { candidate: ev.candidate.candidate, sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0 },
                   }));
                 }
               };
-              pc.onconnectionstatechange = () => {
-                if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
+              conn.onconnectionstatechange = () => {
+                if (pc !== conn) return;
+                if (conn.connectionState === 'connected' && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: 'webrtc_connected' }));
+                } else if (conn.connectionState === 'failed' || conn.connectionState === 'closed') {
+                  dcRef.current = null;
+                  webrtcActiveRef.current = false;
                   setWebrtcActive(false);
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'fallback_resume' }));
+                  }
                 }
               };
-              await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
-              const ans = await pc.createAnswer();
-              await pc.setLocalDescription(ans);
+              await conn.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+              const ans = await conn.createAnswer();
+              await conn.setLocalDescription(ans);
               if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "webrtc_answer", sdp: ans.sdp }));
+                ws.send(JSON.stringify({ type: 'webrtc_answer', sdp: ans.sdp }));
               }
             } catch {
+              webrtcActiveRef.current = false;
               setWebrtcActive(false);
             }
           })();
-        } else if (msg.type === "webrtc_ice" && msg.candidate && pc) {
+        } else if (msg.type === 'webrtc_ice' && msg.candidate && pc) {
           pc.addIceCandidate(msg.candidate).catch(() => {});
-        } else if (msg.type === "webrtc_error") {
+        } else if (msg.type === 'webrtc_error') {
+          webrtcActiveRef.current = false;
           setWebrtcActive(false);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'fallback_resume' }));
+          }
         } else if (msg.type === 'title' && typeof msg.title === 'string') {
           onTitleRef.current?.(msg.title);
         } else if (msg.type === 'cursor' && typeof msg.cursor === 'string') {
@@ -678,9 +968,30 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       } catch {}
     };
 
+    if (engineMode === 'webrtc-hybrid') {
+      hybridTimer = setInterval(() => {
+        if (closed || !webrtcActiveRef.current || hybridShowCanvasRef.current) return;
+        const now = performance.now();
+        if (lastVideoFrameAt > 0 && now - lastVideoFrameAt > 320 && now - lastFallbackSnapAt > 550) {
+          lastFallbackSnapAt = now;
+          hybridSnapExpected = true;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'fallback_resume' }));
+          }
+        }
+      }, 140);
+    }
+
     return () => {
       closed = true;
+      if (hybridTimer) clearInterval(hybridTimer);
+      dcRef.current = null;
       if (pc) { try { pc.close(); } catch {} pc = null; }
+      if (wcDecoder) { try { wcDecoder.close(); } catch {} wcDecoder = null; }
+      if (mseUrl) { try { URL.revokeObjectURL(mseUrl); } catch {} mseUrl = null; }
+      mseSource = null;
+      mseSb = null;
+      mseQueue = [];
       triggerPaintRef.current = null;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       for (const slot of readySlots.values()) {
@@ -694,7 +1005,7 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       ws.close();
       wsRef.current = null;
     };
-  }, [sessionId, viewId]);
+  }, [sessionId, viewId, streamEngine]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -762,8 +1073,19 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const scaleX = (canvas.width || dimsRef.current.width) / Math.max(1, rect.width);
-    const scaleY = (canvas.height || dimsRef.current.height) / Math.max(1, rect.height);
+    const vid = videoRef.current;
+    const srcW =
+      (webrtcActiveRef.current && vid && vid.videoWidth > 0 ? vid.videoWidth : 0) ||
+      serverDimsRef.current.width ||
+      canvas.width ||
+      dimsRef.current.width;
+    const srcH =
+      (webrtcActiveRef.current && vid && vid.videoHeight > 0 ? vid.videoHeight : 0) ||
+      serverDimsRef.current.height ||
+      canvas.height ||
+      dimsRef.current.height;
+    const scaleX = srcW / Math.max(1, rect.width);
+    const scaleY = srcH / Math.max(1, rect.height);
     return {
       x: Math.max(0, Math.round((clientX - rect.left) * scaleX)),
       y: Math.max(0, Math.round((clientY - rect.top) * scaleY)),
@@ -1152,6 +1474,19 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
         className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
       />
 
+      <video
+        ref={videoRef}
+        data-testid="webrtc-video"
+        autoPlay
+        playsInline
+        muted
+        className={
+          webrtcActive && !hybridShowCanvas
+            ? 'w-full h-full block object-contain outline-none pointer-events-none select-none'
+            : 'hidden'
+        }
+      />
+
       <canvas
         ref={canvasRef}
         onContextMenu={(e) => e.preventDefault()}
@@ -1235,7 +1570,11 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
           sendInput({ type: 'mouseup', x, y, button: mapButton(e.button) });
         }}
         style={{ cursor: cursorStyle }}
-        className="w-full h-full block object-contain outline-none touch-none"
+        className={
+          webrtcActive && !hybridShowCanvas
+            ? 'absolute inset-0 w-full h-full block object-contain outline-none touch-none opacity-0'
+            : 'w-full h-full block object-contain outline-none touch-none'
+        }
       />
 
       {showDropBanner && (

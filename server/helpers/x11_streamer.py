@@ -1186,6 +1186,7 @@ def main() -> None:
 
     # Gentle initial settle window while the X11 app first paints its window
     startup_until = time.monotonic() + 2.4
+    paused = False
 
     while True:
         now = time.monotonic()
@@ -1211,37 +1212,43 @@ def main() -> None:
             cwnd_frames = max(3.0, cwnd_frames * 0.72)
             recompute_pipeline_window()
 
-        active_interval = min_interval
-        if pending_damage and has_sent_full and not force_full:
-            pb = pending_damage[0]
-            if pb is not None and (pb[2] * pb[3]) <= int(width * height * 0.22):
-                active_interval = micro_interval
-
-        can_send = (in_flight == 0) or (in_flight < max_in_flight and inflight_bytes < max_inflight_bytes)
-
-        wait_timeout = 1.5
-        if dirty and can_send:
-            elapsed = now - last_sent
-            wait_timeout = max(0.0, active_interval - elapsed)
-        elif needs_settle and can_send:
-            rem = settle_sec - (now - last_motion_at)
-            wait_timeout = max(0.0, rem)
-        elif now < startup_until:
-            wait_timeout = 0.20
-
-        if libX11.XPending(dpy) == 0 and wait_timeout > 0:
+        if paused:
             try:
-                rlist, _, _ = select.select([x_fd, in_fd], [], [], wait_timeout)
+                rlist, _, _ = select.select([in_fd], [], [], 1.0)
             except (OSError, ValueError):
                 break
         else:
-            rlist = [x_fd]
-            try:
-                r2, _, _ = select.select([in_fd], [], [], 0)
-                if r2:
-                    rlist.append(in_fd)
-            except (OSError, ValueError):
-                break
+            active_interval = min_interval
+            if pending_damage and has_sent_full and not force_full:
+                pb = pending_damage[0]
+                if pb is not None and (pb[2] * pb[3]) <= int(width * height * 0.22):
+                    active_interval = micro_interval
+
+            can_send = (in_flight == 0) or (in_flight < max_in_flight and inflight_bytes < max_inflight_bytes)
+
+            wait_timeout = 1.5
+            if dirty and can_send:
+                elapsed = now - last_sent
+                wait_timeout = max(0.0, active_interval - elapsed)
+            elif needs_settle and can_send:
+                rem = settle_sec - (now - last_motion_at)
+                wait_timeout = max(0.0, rem)
+            elif now < startup_until:
+                wait_timeout = 0.20
+
+            if libX11.XPending(dpy) == 0 and wait_timeout > 0:
+                try:
+                    rlist, _, _ = select.select([x_fd, in_fd], [], [], wait_timeout)
+                except (OSError, ValueError):
+                    break
+            else:
+                rlist = [x_fd]
+                try:
+                    r2, _, _ = select.select([in_fd], [], [], 0)
+                    if r2:
+                        rlist.append(in_fd)
+                except (OSError, ValueError):
+                    break
 
         if in_fd in rlist:
             try:
@@ -1384,10 +1391,31 @@ def main() -> None:
                                 force_full = True
                                 pending_damage = None
                                 dirty = True
+                            elif ctype == "pause":
+                                paused = True
+                                pending_damage = None
+                                dirty = False
+                                needs_settle = False
+                            elif ctype == "resume":
+                                paused = False
+                                if damage:
+                                    libXdamage.XDamageSubtract(dpy, damage, 0, 0)
+                                while libX11.XPending(dpy) > 0:
+                                    libX11.XNextEvent(dpy, ctypes.byref(ev))
+                                prev_cache.reset()
+                                force_full = True
+                                pending_damage = None
+                                dirty = True
+                                in_flight = 0
+                                inflight_bytes = 0
+                                sent_queue.clear()
                         except Exception:
                             pass
             except OSError:
                 break
+
+        if paused:
+            continue
 
         got_new_damage = False
         while libX11.XPending(dpy) > 0:

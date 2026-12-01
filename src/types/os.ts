@@ -25,6 +25,11 @@ export interface StreamPreferences {
   audioEnabled: boolean;
   scrollSensitivity?: number;
   smoothBuffer?: boolean;
+  streamEngine?:
+    | 'webrtc-hybrid-gate'
+    | 'webrtc-hybrid'
+    | 'mjpeg-baseline'
+    | 'webcodecs-h264-444';
 }
 
 export interface BrowserPreferences {
@@ -140,6 +145,7 @@ export const DEFAULT_STREAM_PREFERENCES: StreamPreferences = {
   audioEnabled: true,
   scrollSensitivity: 1.0,
   smoothBuffer: false,
+  streamEngine: 'webrtc-hybrid',
 };
 
 export const DEFAULT_BROWSER_PREFERENCES: BrowserPreferences = {
