@@ -678,7 +678,7 @@ export class LinuxAppSession {
     const dims = clampDim(opts.width || 720, opts.height || 480, this.screenWidth, this.screenHeight);
     this.width = dims.width;
     this.height = dims.height;
-    this.fps = Math.max(8, Math.min(60, opts.fps || 45));
+    this.fps = Math.max(8, Math.min(60, opts.fps || 60));
     this.quality = Math.max(2, Math.min(10, opts.quality || 4));
     this.maxQuality = Math.max(45, Math.min(95, opts.maxQuality ?? Math.max(60, Math.min(88, 92 - this.quality * 4))));
     this.motionQuality = Math.max(30, Math.min(this.maxQuality, opts.motionQuality ?? Math.max(40, this.maxQuality - 24)));

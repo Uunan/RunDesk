@@ -179,7 +179,7 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
-    type PaintPatch = { rx: number; ry: number; bitmap: ImageBitmap };
+    interface PaintPatch { rx: number; ry: number; rw?: number; rh?: number; bitmap: ImageBitmap; }
     type DecodedSlot = {
       seq: number;
       kind: 'full' | 'patches';
@@ -211,6 +211,11 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
           canvas.getContext('2d');
       }
       return ctxRef.current;
+    };
+
+    const decodeJpegFast = (bytes: Uint8Array): Promise<ImageBitmap> => {
+      const blob = new Blob([bytes as BlobPart], { type: "image/jpeg" });
+      return createImageBitmap(blob, { colorSpaceConversion: "none" });
     };
 
     const disposeSlot = (slot: DecodedSlot) => {
@@ -275,7 +280,11 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
         const ctx = getCtx(canvas);
         if (ctx) {
           for (const p of slot.patches) {
-            ctx.drawImage(p.bitmap, p.rx, p.ry);
+            if (p.rw && p.rh && (p.rw !== p.bitmap.width || p.rh !== p.bitmap.height)) {
+              ctx.drawImage(p.bitmap, p.rx, p.ry, p.rw, p.rh);
+            } else {
+              ctx.drawImage(p.bitmap, p.rx, p.ry);
+            }
           }
         }
         return true;
@@ -432,16 +441,18 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       }
     };
 
+    let activeDecodes = 0;
     const enqueueFullFrame = (bytes: Uint8Array) => {
+      if (!smoothBufferRef.current && activeDecodes >= 2) return;
+      activeDecodes += 1;
       const arrivedAt = recordFrameArrival('full');
       const seq = nextSeq++;
       if (!smoothBufferRef.current) {
         dropStaleBefore(seq);
       }
-      pendingAckCount += 1;
-      const blob = new Blob([bytes as BlobPart], { type: 'image/jpeg' });
-      createImageBitmap(blob, { colorSpaceConversion: 'none' })
+      decodeJpegFast(bytes)
         .then((bitmap) => {
+          activeDecodes = Math.max(0, activeDecodes - 1);
           if (closed || seq < nextPaintSeq) {
             bitmap.close();
             flushAcks();
@@ -455,12 +466,11 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
             arrivedAt,
             patches: [{ rx: 0, ry: 0, bitmap }],
           });
-          if (smoothBufferRef.current) {
-            flushAcks();
-          }
+          flushAcks();
           schedulePaint();
         })
         .catch(() => {
+          activeDecodes = Math.max(0, activeDecodes - 1);
           readySlots.set(seq, { seq, kind: 'full', fullW: 0, fullH: 0, arrivedAt, failed: true });
           flushAcks();
           schedulePaint();
@@ -471,15 +481,22 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       if (buf.byteLength <= 13) return;
       const arrivedAt = recordFrameArrival('patches');
       const seq = nextSeq++;
-      pendingAckCount += 1;
       const dv = new DataView(buf);
       const rx = dv.getUint16(1, false);
       const ry = dv.getUint16(3, false);
+      const rw = dv.getUint16(5, false);
+      const rh = dv.getUint16(7, false);
       const fullW = dv.getUint16(9, false);
       const fullH = dv.getUint16(11, false);
-      const blob = new Blob([new Uint8Array(buf, 13) as BlobPart], { type: 'image/jpeg' });
-      createImageBitmap(blob, { colorSpaceConversion: 'none' })
+      const isFullRect = rx === 0 && ry === 0 && rw >= fullW * 0.85 && rh >= fullH * 0.85;
+      if (!smoothBufferRef.current && isFullRect) {
+        if (activeDecodes >= 2) return;
+        dropStaleBefore(seq);
+      }
+      if (isFullRect) activeDecodes += 1;
+      decodeJpegFast(new Uint8Array(buf, 13))
         .then((bitmap) => {
+          if (isFullRect) activeDecodes = Math.max(0, activeDecodes - 1);
           if (closed || seq < nextPaintSeq) {
             bitmap.close();
             flushAcks();
@@ -491,14 +508,13 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
             fullW,
             fullH,
             arrivedAt,
-            patches: [{ rx, ry, bitmap }],
+            patches: [{ rx, ry, rw, rh, bitmap }],
           });
-          if (smoothBufferRef.current) {
-            flushAcks();
-          }
+          flushAcks();
           schedulePaint();
         })
         .catch(() => {
+          if (isFullRect) activeDecodes = Math.max(0, activeDecodes - 1);
           readySlots.set(seq, { seq, kind: 'patches', fullW, fullH, arrivedAt, failed: true });
           flushAcks();
           schedulePaint();
@@ -515,19 +531,20 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       if (count === 0) return;
 
       const seq = nextSeq++;
-      pendingAckCount += 1;
       let off = 7;
       const jobs: Array<Promise<PaintPatch>> = [];
       for (let i = 0; i < count; i++) {
         if (off + 12 > buf.byteLength) break;
         const rx = dv.getUint16(off, false);
         const ry = dv.getUint16(off + 2, false);
+        const rw = dv.getUint16(off + 4, false);
+        const rh = dv.getUint16(off + 6, false);
         const jlen = dv.getUint32(off + 8, false);
         off += 12;
         if (jlen <= 0 || off + jlen > buf.byteLength) break;
-        const blob = new Blob([new Uint8Array(buf, off, jlen) as BlobPart], { type: 'image/jpeg' });
+        const slice = new Uint8Array(buf, off, jlen);
         off += jlen;
-        jobs.push(createImageBitmap(blob, { colorSpaceConversion: 'none' }).then((bitmap) => ({ rx, ry, bitmap })));
+        jobs.push(decodeJpegFast(slice).then((bitmap) => ({ rx, ry, rw, rh, bitmap })));
       }
       if (jobs.length === 0) {
         readySlots.set(seq, { seq, kind: 'patches', fullW, fullH, arrivedAt, failed: true });
@@ -543,9 +560,7 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
             return;
           }
           readySlots.set(seq, { seq, kind: 'patches', fullW, fullH, arrivedAt, patches });
-          if (smoothBufferRef.current) {
-            flushAcks();
-          }
+          flushAcks();
           schedulePaint();
         })
         .catch(() => {
@@ -571,6 +586,10 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
         const buf = ev.data;
         if (buf.byteLength < 2) return;
         const header = new Uint8Array(buf, 0, 1)[0];
+        if (header === 0x01 || header === 0x03 || header === 0x04) {
+          pendingAckCount += 1;
+          flushAcks();
+        }
         if (header === 0x01) {
           enqueueFullFrame(new Uint8Array(buf, 1));
         } else if (header === 0x03) {

@@ -134,7 +134,7 @@ export const DEFAULT_STREAM_PREFERENCES: StreamPreferences = {
   maxDpr: 2,
   settlePng: true,
   settleDelayMs: 200,
-  x11Fps: 45,
+  x11Fps: 60,
   x11MaxQuality: 86,
   x11MotionQuality: 58,
   audioEnabled: true,

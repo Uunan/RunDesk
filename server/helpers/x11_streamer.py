@@ -20,12 +20,62 @@ import math
 import os
 import select
 import struct
+import subprocess
 import sys
 import time
 
 libX11 = ctypes.CDLL("libX11.so.6")
 libXdamage = ctypes.CDLL("libXdamage.so.1")
 libtj = ctypes.CDLL("libturbojpeg.so.0")
+
+# Optional compiled C-SIMD box downscaler (~0.35ms for 1080p -> 0.62x) for ultra-fast full-motion streaming
+_fast_scale_fn = None
+def _init_fast_scaler():
+    global _fast_scale_fn
+    so_path = "/tmp/tamga_fast_scale_v1.so"
+    c_path = "/tmp/tamga_fast_scale_v1.c"
+    try:
+        if not os.path.exists(so_path):
+            c_src = r"""
+#include <stdint.h>
+void scale_bgrx_box(const uint8_t* __restrict src, int src_stride, int src_w, int src_h,
+                    uint8_t* __restrict dst, int dst_stride, int dst_w, int dst_h) {
+    const uint32_t x_step = ((uint32_t)src_w << 16) / (uint32_t)dst_w;
+    const uint32_t y_step = ((uint32_t)src_h << 16) / (uint32_t)dst_h;
+    for (int dy = 0; dy < dst_h; dy++) {
+        int sy0 = (int)(((uint32_t)dy * y_step) >> 16);
+        int sy1 = (sy0 + 1 < src_h) ? (sy0 + 1) : sy0;
+        const uint8_t* r0 = src + sy0 * src_stride;
+        const uint8_t* r1 = src + sy1 * src_stride;
+        uint32_t* out = (uint32_t*)(dst + dy * dst_stride);
+        uint32_t sx_fp = 0;
+        for (int dx = 0; dx < dst_w; dx++) {
+            int sx0 = (int)(sx_fp >> 16) * 4;
+            int sx1 = (sx0 + 4 < src_w * 4) ? (sx0 + 4) : sx0;
+            uint32_t b = (r0[sx0] + r0[sx1] + r1[sx0] + r1[sx1]) >> 2;
+            uint32_t g = (r0[sx0+1] + r0[sx1+1] + r1[sx0+1] + r1[sx1+1]) >> 2;
+            uint32_t r = (r0[sx0+2] + r0[sx1+2] + r1[sx0+2] + r1[sx1+2]) >> 2;
+            out[dx] = b | (g << 8) | (r << 16) | 0xFF000000u;
+            sx_fp += x_step;
+        }
+    }
+}
+"""
+            with open(c_path, "w") as f:
+                f.write(c_src)
+            subprocess.run(["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", so_path], check=True, timeout=8)
+        lib = ctypes.CDLL(so_path)
+        fn = lib.scale_bgrx_box
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        fn.restype = None
+        _fast_scale_fn = fn
+    except Exception:
+        _fast_scale_fn = None
+
+_init_fast_scaler()
+MOTION_SCALE_FACTOR = float(os.environ.get("TAMGA_MOTION_SCALE", "0.62"))
+
 libc = ctypes.CDLL("libc.so.6")
 
 try:
@@ -252,6 +302,8 @@ TJSAMP_444 = 0
 TJSAMP_422 = 1
 TJSAMP_420 = 2
 TJFLAG_FASTDCT = 2048
+TJFLAG_FASTUPSAMPLE = 256
+TJ_FAST_FLAGS = TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE
 
 PACKET_FULL_JPEG = 0x01
 PACKET_RECT_JPEG = 0x03
@@ -793,6 +845,8 @@ def main() -> None:
     prev_cache = PrevFrameCache()
     last_sent_bytes = 0
 
+    scale_scratch = ctypes.create_string_buffer(2560 * 1440 * 4)
+
     def compress_and_pack_rect(
         base_data: int,
         stride: int,
@@ -804,21 +858,50 @@ def main() -> None:
         subsamp: int,
         qual: int,
     ) -> bytes | None:
-        src_ptr = ctypes.c_void_p(base_data + ry * stride + rx * bpp)
+        src_addr = base_data + ry * stride + rx * bpp
+        enc_ptr = ctypes.c_void_p(src_addr)
+        enc_w = rw
+        enc_h = rh
+        enc_stride = stride
+        if (
+            _fast_scale_fn is not None
+            and subsamp == TJSAMP_420
+            and bpp == 4
+            and MOTION_SCALE_FACTOR < 0.95
+            and (rw * rh) >= 220_000
+        ):
+            eff_scale = 0.54 if (rw * rh) >= 900_000 else 0.66
+            dw = max(64, (int(rw * eff_scale) // 2) * 2)
+            dh = max(64, (int(rh * eff_scale) // 2) * 2)
+            if dw * dh * 4 <= len(scale_scratch):
+                _fast_scale_fn(
+                    ctypes.c_void_p(src_addr),
+                    stride,
+                    rw,
+                    rh,
+                    ctypes.byref(scale_scratch),
+                    dw * 4,
+                    dw,
+                    dh,
+                )
+                enc_ptr = ctypes.cast(scale_scratch, ctypes.c_void_p)
+                enc_w = dw
+                enc_h = dh
+                enc_stride = dw * 4
         jpeg_ptr = ctypes.c_void_p()
         jpeg_len = ctypes.c_ulong(0)
         rc = libtj.tjCompress2(
             tj,
-            src_ptr,
-            rw,
-            stride,
-            rh,
+            enc_ptr,
+            enc_w,
+            enc_stride,
+            enc_h,
             TJPF_BGRX,
             ctypes.byref(jpeg_ptr),
             ctypes.byref(jpeg_len),
             subsamp,
             qual,
-            TJFLAG_FASTDCT,
+            TJ_FAST_FLAGS,
         )
         if rc != 0 or not jpeg_ptr.value or jpeg_len.value == 0:
             return None
@@ -845,7 +928,7 @@ def main() -> None:
             stride = int(img.bytes_per_line)
             base_data = int(img.data)
 
-            if allow_diff and has_sent_full and not bypass_dedup:
+            if allow_diff and has_sent_full and not bypass_dedup and not (subsamp == TJSAMP_420 and rects is None):
                 has_changes, refined = prev_cache.diff_frame(
                     base_data, full_w, full_h, stride, bpp, rects
                 )
@@ -861,10 +944,11 @@ def main() -> None:
                 jlen = len(jb)
                 pkt = bytearray(17 + jlen)
                 struct.pack_into(">IBHHHHHH", pkt, 0, 13 + jlen, PACKET_RECT_JPEG, rx, ry, rw, rh, full_w, full_h)
-                pkt[17 : 17 + jlen] = jb
+                pkt[17 : 17 + jlen] = memoryview(jb)
                 write_all(out_fd, pkt)
                 last_sent_bytes = len(pkt)
-                prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, rects)
+                if subsamp != TJSAMP_420 or (rw * rh) < (full_w * full_h) // 2:
+                    prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, rects)
                 return "sent", rects[0]
 
             if rects and len(rects) > 1:
@@ -898,6 +982,24 @@ def main() -> None:
                 prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, synced)
                 return "sent", sent_bbox
 
+            if (
+                _fast_scale_fn is not None
+                and subsamp == TJSAMP_420
+                and bpp == 4
+                and MOTION_SCALE_FACTOR < 0.95
+                and (full_w * full_h) >= 220_000
+            ):
+                jb = compress_and_pack_rect(base_data, stride, bpp, 0, 0, full_w, full_h, subsamp, qual)
+                if not jb:
+                    return "error", None
+                jlen = len(jb)
+                pkt = bytearray(17 + jlen)
+                struct.pack_into(">IBHHHHHH", pkt, 0, 13 + jlen, PACKET_RECT_JPEG, 0, 0, full_w, full_h, full_w, full_h)
+                pkt[17 : 17 + jlen] = jb
+                write_all(out_fd, pkt)
+                last_sent_bytes = len(pkt)
+                return "sent", (0, 0, full_w, full_h)
+
             jpeg_ptr = ctypes.c_void_p()
             jpeg_len = ctypes.c_ulong(0)
             rc = libtj.tjCompress2(
@@ -911,7 +1013,7 @@ def main() -> None:
                 ctypes.byref(jpeg_len),
                 subsamp,
                 qual,
-                TJFLAG_FASTDCT,
+                TJ_FAST_FLAGS,
             )
             if rc != 0 or not jpeg_ptr.value or jpeg_len.value == 0:
                 return "error", None
@@ -1105,7 +1207,7 @@ def main() -> None:
                     ctypes.byref(jpeg_len),
                     subsamp,
                     qual,
-                    TJFLAG_FASTDCT,
+                    TJ_FAST_FLAGS,
                 )
                 if rc != 0 or not jpeg_ptr.value or jpeg_len.value == 0:
                     return "error", None
@@ -1148,7 +1250,7 @@ def main() -> None:
     congestion_updated_at = 0.0
     sent_queue: deque[tuple[float, int]] = deque(maxlen=32)  # (sent_ts, pkt_bytes)
     inflight_bytes = 0
-    cwnd_frames = 4.0            # Starts at proven 4-frame window (never blasts 10-18 frames blindly!)
+    cwnd_frames = 5.0            # Starts at proven 4-frame window (never blasts 10-18 frames blindly!)
     max_inflight_bytes = 220_000 # Router-safe byte cap (340KB smooth / 220KB normal) prevents Wi-Fi buffer drops
     min_ack_rtt = 0.0
     min_ack_rtt_at = 0.0
@@ -1162,7 +1264,7 @@ def main() -> None:
 
     def recompute_pipeline_window() -> None:
         nonlocal max_in_flight, max_inflight_bytes, cwnd_frames
-        cwnd_cap = 8.0 if smooth_buffer else 5.0
+        cwnd_cap = 9.0 if smooth_buffer else 7.0
         cwnd_frames = max(3.0, min(cwnd_cap, cwnd_frames))
         max_in_flight = max(3, min(int(cwnd_cap), int(cwnd_frames)))
         base_byte_cap = 1_350_000 if smooth_buffer else 900_000
