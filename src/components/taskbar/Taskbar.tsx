@@ -1,28 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AppWindow,
+  ArrowLeftRight,
   Bell,
-  Check,
   ChevronLeft,
   ChevronRight,
   Eye,
   Folder,
   HardDrive,
   Layers,
-  Link2,
+  LayoutGrid,
   Lock,
   LogOut,
+  Maximize2,
   Minimize2,
   Monitor,
+  MonitorUp,
   Moon,
   Play,
   Plus,
+  Power,
   RotateCw,
   Search,
   Settings,
   SlidersHorizontal,
   Sun,
-  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -37,6 +40,7 @@ import {
   type VFSNode,
   type VirtualDesktopInfo,
 } from '../../types/os';
+import { useDisplayViewport, type DisplayContextValue } from '../../contexts/DisplayContext';
 import {
   AppStoreIcon,
   FileIcon,
@@ -47,6 +51,15 @@ import {
   TerminalAppIcon,
 } from '../icons/FileIcon';
 import { formatUptime, getFileTypeLabel } from '../../utils/format';
+
+interface LogicalRectLike {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
 
 interface TaskbarProps {
   windows: OSWindow[];
@@ -60,6 +73,10 @@ interface TaskbarProps {
   brightness: number;
   volume: number;
   muted: boolean;
+  nightLight?: boolean;
+  displayId?: 1 | 2;
+  hasSecondaryDisplay?: boolean;
+  displayResolutionLabel?: string;
   currentDesktop: VirtualDesktopInfo;
   desktops: VirtualDesktopInfo[];
   linuxApps: LinuxAppInfo[];
@@ -71,6 +88,10 @@ interface TaskbarProps {
   onCreateDesktop: (name?: string) => void;
   onDeleteDesktop: (id: string) => void;
   onCopyDesktopLink: (id: string) => void;
+  onOpenWorkspaceOverview?: () => void;
+  onToggleNightLight?: () => void;
+  onOpenSecondaryDisplay?: () => void;
+  onMoveWindowToDisplay?: (winId: string, targetDisplayId: 1 | 2) => void;
   onChangeBrightness: (v: number) => void;
   onChangeVolume: (v: number) => void;
   onToggleMute: () => void;
@@ -87,6 +108,7 @@ interface TaskbarProps {
   onCloseWindow: (winId: string) => void;
   onLockScreen: () => void;
   onReboot: () => void;
+  onHardReset?: () => void;
   onLogout?: () => void;
 }
 
@@ -94,7 +116,7 @@ type ActiveFlyout = 'launcher' | 'controls' | 'notifications' | 'calendar' | nul
 
 interface DockContextState {
   title: string;
-  anchor: DOMRect;
+  anchor: LogicalRectLike;
   win?: OSWindow;
   onOpen?: () => void;
   onNewWindow?: () => void;
@@ -159,13 +181,15 @@ function resolveDockPalette(dock: DockPreferences, theme: 'dark' | 'light') {
 }
 
 function computeAnchoredFlyoutStyle(
-  anchor: DOMRect | null,
+  anchor: LogicalRectLike | null,
   dockPos: DockPreferences['position'],
   panelWidth: number,
-  panelHeightEst: number
+  panelHeightEst: number,
+  vpWidth = 1280,
+  vpHeight = 800
 ): React.CSSProperties {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const vw = vpWidth;
+  const vh = vpHeight;
   const safe = 12;
   const gap = 12;
   const effectiveW = Math.min(panelWidth, vw - safe * 2);
@@ -207,8 +231,9 @@ const DockMagnifySlot: React.FC<{
   maxScale: number;
   pointer: { x: number; y: number } | null;
   pos: DockPreferences['position'];
+  vp: DisplayContextValue;
   children: React.ReactNode;
-}> = ({ enabled, maxScale, pointer, pos, children }) => {
+}> = ({ enabled, maxScale, pointer, pos, vp, children }) => {
   const slotRef = useRef<HTMLDivElement>(null);
   const baseMetricsRef = useRef<{ center: number; size: number } | null>(null);
   const isVert = pos === 'left' || pos === 'right';
@@ -216,7 +241,7 @@ const DockMagnifySlot: React.FC<{
   if (!pointer || !enabled) {
     baseMetricsRef.current = null;
   } else if (!baseMetricsRef.current && slotRef.current) {
-    const rect = slotRef.current.getBoundingClientRect();
+    const rect = vp.toLogicalRect(slotRef.current.getBoundingClientRect());
     baseMetricsRef.current = {
       center: isVert ? rect.top + rect.height / 2 : rect.left + rect.width / 2,
       size: isVert ? rect.height : rect.width,
@@ -335,6 +360,10 @@ export const Taskbar: React.FC<TaskbarProps> = ({
   brightness,
   volume,
   muted,
+  nightLight = false,
+  displayId = 1,
+  hasSecondaryDisplay = false,
+  displayResolutionLabel = 'Oto',
   currentDesktop,
   desktops,
   linuxApps,
@@ -344,8 +373,10 @@ export const Taskbar: React.FC<TaskbarProps> = ({
   authEnabled,
   onSwitchDesktop,
   onCreateDesktop,
-  onDeleteDesktop,
-  onCopyDesktopLink,
+  onOpenWorkspaceOverview,
+  onToggleNightLight,
+  onOpenSecondaryDisplay,
+  onMoveWindowToDisplay,
   onChangeBrightness,
   onChangeVolume,
   onToggleMute,
@@ -362,18 +393,22 @@ export const Taskbar: React.FC<TaskbarProps> = ({
   onCloseWindow,
   onLockScreen,
   onReboot,
+  onHardReset,
   onLogout,
 }) => {
+  const vp = useDisplayViewport();
+  const [powerMenuOpen, setPowerMenuOpen] = useState(false);
   const [flyout, setFlyout] = useState<ActiveFlyout>(null);
-  const [flyoutAnchor, setFlyoutAnchor] = useState<DOMRect | null>(null);
+  const [flyoutAnchor, setFlyoutAnchor] = useState<LogicalRectLike | null>(null);
   const [dockCtx, setDockCtx] = useState<DockContextState | null>(null);
   const [dockPointer, setDockPointer] = useState<{ x: number; y: number } | null>(null);
 
   const [now, setNow] = useState(() => new Date());
   const [startSearch, setStartSearch] = useState('');
-  const [newDesktopName, setNewDesktopName] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [calCursor, setCalCursor] = useState(() => new Date());
+  const [isFullscreen, setIsFullscreen] = useState(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement)
+  );
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -382,9 +417,16 @@ export const Taskbar: React.FC<TaskbarProps> = ({
   }, []);
 
   useEffect(() => {
+    const syncFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', syncFs);
+    return () => document.removeEventListener('fullscreenchange', syncFs);
+  }, []);
+
+  useEffect(() => {
     const handleDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setFlyout(null);
+        setPowerMenuOpen(false);
         setDockCtx(null);
       }
     };
@@ -394,7 +436,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
 
   const toggleFlyout = (target: ActiveFlyout, e: React.MouseEvent<HTMLButtonElement>) => {
     setDockCtx(null);
-    const rect = e.currentTarget.getBoundingClientRect();
+    const rect = vp.toLogicalRect(e.currentTarget.getBoundingClientRect());
     setFlyoutAnchor(rect);
     setFlyout((prev) => (prev === target ? null : target));
   };
@@ -408,8 +450,18 @@ export const Taskbar: React.FC<TaskbarProps> = ({
     setFlyout(null);
     setDockCtx({
       ...payload,
-      anchor: e.currentTarget.getBoundingClientRect(),
+      anchor: vp.toLogicalRect(e.currentTarget.getBoundingClientRect()),
     });
+  };
+
+  const toggleBrowserFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen?.();
+      }
+    } catch {}
   };
 
   const installedLinuxApps = useMemo(
@@ -560,18 +612,18 @@ export const Taskbar: React.FC<TaskbarProps> = ({
       const radius = styleMode === 'minimal' ? 'rounded-full' : 'rounded-[26px]';
       if (pos === 'top') {
         const edge = styleMode === 'minimal' ? 'top-2.5' : 'top-3';
-        return `${base} ${dir} ${edge} left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] ${radius}`;
+        return `${base} ${dir} ${edge} left-1/2 -translate-x-1/2 ${radius}`;
       }
       if (pos === 'left') {
         const edge = styleMode === 'minimal' ? 'left-2.5' : 'left-3';
-        return `${base} ${dir} ${edge} top-1/2 -translate-y-1/2 max-h-[calc(100vh-24px)] ${radius}`;
+        return `${base} ${dir} ${edge} top-1/2 -translate-y-1/2 ${radius}`;
       }
       if (pos === 'right') {
         const edge = styleMode === 'minimal' ? 'right-2.5' : 'right-3';
-        return `${base} ${dir} ${edge} top-1/2 -translate-y-1/2 max-h-[calc(100vh-24px)] ${radius}`;
+        return `${base} ${dir} ${edge} top-1/2 -translate-y-1/2 ${radius}`;
       }
       const edge = styleMode === 'minimal' ? 'bottom-2.5' : 'bottom-3';
-      return `${base} ${dir} ${edge} left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] ${radius}`;
+      return `${base} ${dir} ${edge} left-1/2 -translate-x-1/2 ${radius}`;
     }
 
     // Default: floating full-width inset bar
@@ -634,6 +686,8 @@ export const Taskbar: React.FC<TaskbarProps> = ({
     boxShadow: styleMode === 'full' ? 'none' : 'var(--os-dock-shadow)',
     height: isVertical ? undefined : `${sizeTokens.barThickPx}px`,
     width: isVertical ? `${sizeTokens.barThickPx}px` : undefined,
+    maxWidth: isCompactDock && !isVertical ? Math.max(240, vp.width - 24) : undefined,
+    maxHeight: isCompactDock && isVertical ? Math.max(240, vp.height - 24) : undefined,
     paddingLeft: !isVertical ? `${sidePad}px` : `${Math.max(4, Math.round(sidePad * 0.45))}px`,
     paddingRight: !isVertical ? `${sidePad}px` : `${Math.max(4, Math.round(sidePad * 0.45))}px`,
     paddingTop: isVertical ? `${sidePad}px` : `${Math.max(4, Math.round(sizeTokens.padPx * 0.35))}px`,
@@ -652,6 +706,8 @@ export const Taskbar: React.FC<TaskbarProps> = ({
     paddingInline: `${sizeTokens.pillPadX}px`,
   };
 
+  const otherDisplayId: 1 | 2 = displayId === 2 ? 1 : 2;
+
   return (
     <div ref={containerRef} className="select-none">
       {/* 0. DOCK RIGHT-CLICK CONTEXT MENU — Animated & anchored right above the clicked Dock icon */}
@@ -660,10 +716,10 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           key={`dock-ctx-${dockCtx.title}`}
           data-testid="dock-context-menu"
           style={{
-            ...computeAnchoredFlyoutStyle(dockCtx.anchor, pos, 200, 150),
+            ...computeAnchoredFlyoutStyle(dockCtx.anchor, pos, 210, 180, vp.width, vp.height),
             boxShadow: 'var(--os-shadow)',
           }}
-          className={`fixed z-[9990] w-50 rounded-2xl bg-[var(--os-surface-2)]/95 backdrop-blur-xl border border-[var(--os-border-strong)] p-1.5 text-xs text-[var(--os-text)] ${flyoutAnimClass}`}
+          className={`fixed z-[9990] w-52 rounded-2xl bg-[var(--os-surface-2)]/95 backdrop-blur-xl border border-[var(--os-border-strong)] p-1.5 text-xs text-[var(--os-text)] ${flyoutAnimClass}`}
         >
           <div className="px-2.5 py-1.5 text-[11px] font-semibold text-[var(--os-text-muted)] truncate border-b border-[var(--os-border)] mb-1">
             {dockCtx.title}
@@ -696,6 +752,19 @@ export const Taskbar: React.FC<TaskbarProps> = ({
                 >
                   <Plus className="w-3.5 h-3.5 text-[var(--os-text-muted)]" />
                   <span>Yeni Pencere</span>
+                </button>
+              )}
+
+              {onMoveWindowToDisplay && (hasSecondaryDisplay || displayId === 2) && (
+                <button
+                  onClick={() => {
+                    onMoveWindowToDisplay(dockCtx.win!.id, otherDisplayId);
+                    setDockCtx(null);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl hover:bg-[var(--os-hover)] flex items-center gap-2 text-left transition-colors"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--os-text-muted)]" />
+                  <span>Ekran {otherDisplayId}&apos;ye Taşı</span>
                 </button>
               )}
 
@@ -734,10 +803,11 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           key="flyout-launcher"
           data-testid="flyout-launcher"
           style={{
-            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 390, 480),
+            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 390, 480, vp.width, vp.height),
+            maxWidth: Math.max(240, vp.width - 24),
             boxShadow: 'var(--os-shadow)',
           }}
-          className={`fixed z-[9980] w-[390px] max-w-[calc(100vw-24px)] rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] overflow-hidden text-[var(--os-text)] ${flyoutAnimClass}`}
+          className={`fixed z-[9980] w-[390px] rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] overflow-hidden text-[var(--os-text)] ${flyoutAnimClass}`}
         >
           <div className="p-4 space-y-4">
             <div className="relative">
@@ -944,16 +1014,54 @@ export const Taskbar: React.FC<TaskbarProps> = ({
               >
                 <Lock className="w-3.5 h-3.5" />
               </button>
-              <button
-                onClick={() => {
-                  setFlyout(null);
-                  onReboot();
-                }}
-                title="Yenile"
-                className="p-2 rounded-lg hover:bg-[var(--os-hover)] text-[var(--os-text-muted)] hover:text-[var(--os-text)] transition-colors"
-              >
-                <RotateCw className="w-3.5 h-3.5" />
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="start-power-btn"
+                  onClick={() => setPowerMenuOpen((v) => !v)}
+                  title="Güç / Yeniden Başlat"
+                  className={`p-2 rounded-lg transition-colors ${
+                    powerMenuOpen
+                      ? "bg-red-500/15 text-red-400"
+                      : "hover:bg-[var(--os-hover)] text-[var(--os-text-muted)] hover:text-[var(--os-text)]"
+                  }`}
+                >
+                  <Power className="w-3.5 h-3.5" />
+                </button>
+                {powerMenuOpen && (
+                  <div
+                    data-testid="start-power-menu"
+                    className="absolute right-0 bottom-full mb-2 w-44 rounded-xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] shadow-2xl p-1.5 space-y-0.5 z-50"
+                  >
+                    <button
+                      type="button"
+                      data-testid="power-refresh-btn"
+                      onClick={() => {
+                        setPowerMenuOpen(false);
+                        setFlyout(null);
+                        onReboot();
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[var(--os-hover)] flex items-center gap-2.5 text-xs text-[var(--os-text)] transition-colors"
+                    >
+                      <RotateCw className="w-3.5 h-3.5 text-[var(--os-text-muted)]" />
+                      <span>Yenile</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="power-hard-reset-btn"
+                      onClick={() => {
+                        setPowerMenuOpen(false);
+                        setFlyout(null);
+                        onHardReset?.();
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-red-500/15 flex items-center gap-2.5 text-xs text-red-400 font-medium transition-colors"
+                    >
+                      <Power className="w-3.5 h-3.5" />
+                      <span>Yeniden Başlat</span>
+                    </button>
+                  </div>
+                )}
+              </div>
               {authEnabled && onLogout && (
                 <button
                   onClick={() => {
@@ -971,152 +1079,215 @@ export const Taskbar: React.FC<TaskbarProps> = ({
         </div>
       )}
 
-      {/* 2. CLEAN CONTROL CENTER — Includes Settings, Stream, Theme, Virtual Desktops, Audio, Brightness, Telemetry */}
+      {/* 2. WINDOWS 11-STYLE QUICK SETTINGS CONTROL PANEL */}
       {flyout === 'controls' && (
         <div
           key="flyout-controls"
           data-testid="flyout-controls"
           style={{
-            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 344, 540),
+            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 356, 470, vp.width, vp.height),
+            maxWidth: Math.max(240, vp.width - 24),
+            maxHeight: Math.max(280, vp.height - 96),
             boxShadow: 'var(--os-shadow)',
           }}
-          className={`fixed z-[9980] w-[344px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-115px)] overflow-y-auto rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] p-4 space-y-3.5 text-[var(--os-text)] ${flyoutAnimClass}`}
+          className={`fixed z-[9980] w-[356px] overflow-y-auto rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] text-[var(--os-text)] ${flyoutAnimClass}`}
         >
-          {/* Theme Switcher */}
-          <div className="space-y-1.5">
-            <div className="text-[11px] text-[var(--os-text-muted)]">Görünüm</div>
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)]">
+          <div className="p-3.5 space-y-3">
+            {/* Windows 11 3x2 Quick Action Tiles */}
+            <div data-testid="win-quick-tiles" className="grid grid-cols-3 gap-2">
+              {/* Tile 1: Dark / Light Theme */}
               <button
-                onClick={(e) => onToggleTheme('dark', getOriginFromEvent(e))}
-                data-testid="theme-dark-btn"
-                className={`py-2 px-2.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition-all ${
-                  theme === 'dark'
-                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] shadow-sm'
-                    : 'text-[var(--os-text-muted)] hover:text-[var(--os-text)]'
-                }`}
-              >
-                <Moon className="w-3.5 h-3.5" />
-                <span>Koyu</span>
-              </button>
-              <button
-                onClick={(e) => onToggleTheme('light', getOriginFromEvent(e))}
-                data-testid="theme-light-btn"
-                className={`py-2 px-2.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition-all ${
+                type="button"
+                data-testid="quick-tile-theme"
+                onClick={(e) =>
+                  onToggleTheme(theme === 'dark' ? 'light' : 'dark', getOriginFromEvent(e))
+                }
+                className={`rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] ${
                   theme === 'light'
-                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] shadow-sm'
-                    : 'text-[var(--os-text-muted)] hover:text-[var(--os-text)]'
+                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] border-transparent shadow-sm'
+                    : 'bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]'
                 }`}
               >
-                <Sun className="w-3.5 h-3.5" />
-                <span>Açık</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Virtual Desktops Switcher (moved cleanly into Control Center!) */}
-          <div data-testid="control-center-spaces" className="space-y-2 pt-2.5 border-t border-[var(--os-border)]">
-            <div className="flex items-center justify-between text-[11px] text-[var(--os-text-muted)]">
-              <span className="flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5" />
-                <span>Sanal Masaüstleri</span>
-              </span>
-              <span className="font-mono text-[10px]">{desktops.length}</span>
-            </div>
-
-            <div className="space-y-1 max-h-28 overflow-y-auto">
-              {desktops.map((d) => {
-                const active = d.id === currentDesktop.id;
-                return (
-                  <div
-                    key={d.id}
-                    className={`flex items-center justify-between px-2.5 py-1.5 rounded-xl border transition-colors ${
-                      active
-                        ? 'bg-[var(--os-surface-3)] border-[var(--os-border-strong)] text-[var(--os-text)]'
-                        : 'bg-[var(--os-bg)] border-[var(--os-border)] text-[var(--os-text-secondary)] hover:bg-[var(--os-hover)]'
-                    }`}
-                  >
-                    <button
-                      onClick={() => {
-                        if (!active) onSwitchDesktop(d.id);
-                        setFlyout(null);
-                      }}
-                      className="flex-1 text-left min-w-0 text-xs font-medium truncate"
-                    >
-                      {d.name}
-                    </button>
-                    <div className="flex items-center gap-0.5 shrink-0 ml-1">
-                      <button
-                        onClick={() => {
-                          onCopyDesktopLink(d.id);
-                          setCopiedId(d.id);
-                          setTimeout(() => setCopiedId(null), 1500);
-                        }}
-                        title="Bağlantıyı kopyala"
-                        className="p-1 rounded-lg hover:bg-[var(--os-hover)] text-[var(--os-text-muted)] hover:text-[var(--os-text)]"
-                      >
-                        {copiedId === d.id ? (
-                          <Check className="w-3 h-3" />
-                        ) : (
-                          <Link2 className="w-3 h-3" />
-                        )}
-                      </button>
-                      {desktops.length > 1 && (
-                        <button
-                          onClick={() => onDeleteDesktop(d.id)}
-                          title="Masaüstünü Sil"
-                          className="p-1 rounded-lg hover:bg-red-500/15 text-[var(--os-text-subtle)] hover:text-red-500"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
+                <div className="flex items-center justify-between w-full">
+                  {theme === 'light' ? (
+                    <Sun className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Moon className="w-4 h-4 shrink-0" />
+                  )}
+                  <ChevronRight className="w-3 h-3 opacity-55" />
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Tema</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {theme === 'dark' ? 'Koyu' : 'Açık'}
                   </div>
-                );
-              })}
+                </div>
+              </button>
+
+              {/* Tile 2: Night Light */}
+              <button
+                type="button"
+                data-testid="quick-tile-nightlight"
+                onClick={() => onToggleNightLight?.()}
+                className={`rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] ${
+                  nightLight
+                    ? 'bg-amber-500 text-zinc-950 border-amber-400 shadow-sm'
+                    : 'bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <Sun className="w-4 h-4 shrink-0" />
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Gece Işığı</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {nightLight ? 'Açık' : 'Kapalı'}
+                  </div>
+                </div>
+              </button>
+
+              {/* Tile 3: Remote Audio */}
+              <button
+                type="button"
+                data-testid="quick-tile-audio"
+                onClick={onToggleMute}
+                className={`rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] ${
+                  !muted && volume > 0
+                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] border-transparent shadow-sm'
+                    : 'bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  {muted || volume === 0 ? (
+                    <VolumeX className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 shrink-0" />
+                  )}
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Uzak Ses</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {muted || volume === 0 ? 'Sessiz' : `%${volume}`}
+                  </div>
+                </div>
+              </button>
+
+              {/* Tile 4: Multi-Monitor */}
+              <button
+                type="button"
+                data-testid="quick-tile-multidisplay"
+                onClick={() => {
+                  if (hasSecondaryDisplay) {
+                    onOpenSettings('display');
+                    setFlyout(null);
+                  } else {
+                    onOpenSecondaryDisplay?.();
+                    setFlyout(null);
+                  }
+                }}
+                className={`rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] ${
+                  hasSecondaryDisplay || displayId === 2
+                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] border-transparent shadow-sm'
+                    : 'bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <MonitorUp className="w-4 h-4 shrink-0" />
+                  <ChevronRight className="w-3 h-3 opacity-55" />
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Çoklu Ekran</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {displayId === 2
+                      ? 'Ekran 2'
+                      : hasSecondaryDisplay
+                      ? '2 Ekran Bağlı'
+                      : '2. Ekran Aç'}
+                  </div>
+                </div>
+              </button>
+
+              {/* Tile 5: Host Fullscreen */}
+              <button
+                type="button"
+                data-testid="quick-tile-fullscreen"
+                onClick={toggleBrowserFullscreen}
+                className={`rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] ${
+                  isFullscreen
+                    ? 'bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] border-transparent shadow-sm'
+                    : 'bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]'
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <Maximize2 className="w-4 h-4 shrink-0" />
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Tam Ekran</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {isFullscreen ? 'Aktif' : 'Pencere'}
+                  </div>
+                </div>
+              </button>
+
+              {/* Tile 6: Linux Workspaces Overview */}
+              <button
+                type="button"
+                data-testid="quick-tile-workspaces"
+                onClick={() => {
+                  setFlyout(null);
+                  onOpenWorkspaceOverview?.();
+                }}
+                className="rounded-xl p-2.5 border text-left transition-all flex flex-col justify-between min-h-[68px] bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border-[var(--os-border)] text-[var(--os-text)]"
+              >
+                <div className="flex items-center justify-between w-full">
+                  <Layers className="w-4 h-4 shrink-0" />
+                  <ChevronRight className="w-3 h-3 opacity-55" />
+                </div>
+                <div className="mt-2 min-w-0">
+                  <div className="text-[11px] font-semibold truncate">Alanlar</div>
+                  <div className="text-[9.5px] opacity-75 truncate">
+                    {desktops.length} Masaüstü
+                  </div>
+                </div>
+              </button>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                onCreateDesktop(newDesktopName.trim() || undefined);
-                setNewDesktopName('');
-                setFlyout(null);
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <input
-                type="text"
-                value={newDesktopName}
-                onChange={(e) => setNewDesktopName(e.target.value)}
-                placeholder="Yeni masaüstü..."
-                className="flex-1 px-2.5 py-1.5 rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)] focus:border-[var(--os-border-strong)] focus:outline-none text-[11px] text-[var(--os-text)] placeholder:text-[var(--os-text-subtle)]"
-              />
-              <button
-                type="submit"
-                className="px-2.5 py-1.5 rounded-xl bg-[var(--os-accent-bg)] hover:opacity-90 text-[var(--os-accent-fg)] text-[11px] font-semibold flex items-center gap-1 shrink-0"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Ekle</span>
-              </button>
-            </form>
-          </div>
-
-          {/* Audio & Brightness */}
-          <div className="space-y-2.5 pt-2.5 border-t border-[var(--os-border)]">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-[var(--os-text-muted)]">
-                <span>Ses</span>
-                <span className="font-mono">%{muted ? 0 : volume}</span>
-              </div>
+            {/* Sliders Box */}
+            <div className="rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)] p-3 space-y-2.5">
               <div className="flex items-center gap-2.5">
                 <button
+                  type="button"
+                  onClick={() => onChangeBrightness(100)}
+                  title="Parlaklığı sıfırla (%100)"
+                  className="p-1.5 rounded-lg bg-[var(--os-surface-2)] hover:bg-[var(--os-surface-3)] text-[var(--os-text)] transition-colors shrink-0"
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                </button>
+                <input
+                  type="range"
+                  min={45}
+                  max={100}
+                  value={brightness}
+                  onChange={(e) => onChangeBrightness(Number(e.target.value))}
+                  style={{ accentColor: 'var(--os-accent-bg)' }}
+                  className="flex-1"
+                />
+                <span className="text-[11px] font-mono text-[var(--os-text-muted)] w-9 text-right">
+                  %{brightness}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
                   onClick={onToggleMute}
-                  className="p-1.5 rounded-lg bg-[var(--os-surface-3)] hover:bg-[var(--os-surface-4)] text-[var(--os-text)] transition-colors"
+                  title={muted ? 'Sesi Aç' : 'Sessize Al'}
+                  className="p-1.5 rounded-lg bg-[var(--os-surface-2)] hover:bg-[var(--os-surface-3)] text-[var(--os-text)] transition-colors shrink-0"
                 >
                   {muted || volume === 0 ? (
-                    <VolumeX className="w-4 h-4 text-red-500" />
+                    <VolumeX className="w-3.5 h-3.5 text-red-500" />
                   ) : (
-                    <Volume2 className="w-4 h-4" />
+                    <Volume2 className="w-3.5 h-3.5" />
                   )}
                 </button>
                 <input
@@ -1128,68 +1299,61 @@ export const Taskbar: React.FC<TaskbarProps> = ({
                   style={{ accentColor: 'var(--os-accent-bg)' }}
                   className="flex-1"
                 />
+                <span className="text-[11px] font-mono text-[var(--os-text-muted)] w-9 text-right">
+                  %{muted ? 0 : volume}
+                </span>
               </div>
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-[var(--os-text-muted)]">
-                <span>Parlaklık</span>
-                <span className="font-mono">%{brightness}</span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <div className="p-1.5 rounded-lg bg-[var(--os-surface-3)] text-[var(--os-text)]">
-                  <Sun className="w-4 h-4" />
-                </div>
-                <input
-                  type="range"
-                  min={45}
-                  max={100}
-                  value={brightness}
-                  onChange={(e) => onChangeBrightness(Number(e.target.value))}
-                  style={{ accentColor: 'var(--os-accent-bg)' }}
-                  className="flex-1"
-                />
-              </div>
-            </div>
+            {/* Quick Display Resolution Strip removed per user request */}
           </div>
 
-          {/* System Telemetry Strip + Single Settings Icon on Left of CPU / RAM */}
-          <div className="pt-2.5 border-t border-[var(--os-border)] flex items-stretch gap-2 text-[11px]">
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSettings('appearance');
-                setFlyout(null);
-              }}
-              data-testid="control-center-settings-btn"
-              title="Ayarlar"
-              aria-label="Ayarlar"
-              className="w-11 shrink-0 rounded-xl bg-[var(--os-bg)] hover:bg-[var(--os-surface-3)] border border-[var(--os-border)] hover:border-[var(--os-border-strong)] flex items-center justify-center text-[var(--os-text)] transition-colors"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-            <div className="flex-1 grid grid-cols-3 gap-1.5 min-w-0">
-              <div className="p-2 rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)]">
-                <div className="text-[var(--os-text-subtle)]">CPU</div>
-                <div className="font-mono font-semibold text-[var(--os-text)] mt-0.5">
-                  %{telemetry?.cpuPercent ?? 6}
-                </div>
-              </div>
-              <div className="p-2 rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)]">
-                <div className="text-[var(--os-text-subtle)]">Bellek</div>
-                <div className="font-mono font-semibold text-[var(--os-text)] mt-0.5">
-                  %{telemetry?.ramPercent ?? 35}
-                </div>
-              </div>
-              <div className="p-2 rounded-xl bg-[var(--os-bg)] border border-[var(--os-border)]">
-                <div className="text-[var(--os-text-subtle)]">Gecikme</div>
-                <div className="font-mono font-semibold text-[var(--os-text)] mt-0.5">{pingMs} ms</div>
-              </div>
+          {/* Windows 11 Footer Strip: Telemetry + Power / Settings */}
+          <div className="px-3.5 py-2.5 bg-[var(--os-sidebar)] border-t border-[var(--os-border)] flex items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-2 min-w-0 text-[var(--os-text-muted)] font-mono">
+              <Activity className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                CPU %{telemetry?.cpuPercent ?? 6} · RAM %{telemetry?.ramPercent ?? 35} · {pingMs}ms
+              </span>
             </div>
-          </div>
-          <div className="text-[10px] text-[var(--os-text-subtle)] flex justify-between">
-            <span>Çalışma Süresi: {formatUptime(telemetry?.uptimeSeconds ?? 0)}</span>
-            <span>{telemetry?.hostname || `${telemetry?.desktopsCount ?? 1} Masaüstü`}</span>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setFlyout(null);
+                  onLockScreen();
+                }}
+                title="Ekranı Kilitle"
+                className="p-1.5 rounded-lg hover:bg-[var(--os-hover)] text-[var(--os-text-muted)] hover:text-[var(--os-text)] transition-colors"
+              >
+                <Lock className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFlyout(null);
+                  onReboot();
+                }}
+                title="Masaüstünü Yenile"
+                className="p-1.5 rounded-lg hover:bg-[var(--os-hover)] text-[var(--os-text-muted)] hover:text-[var(--os-text)] transition-colors"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenSettings('display');
+                  setFlyout(null);
+                }}
+                data-testid="control-center-settings-btn"
+                title="Ayarlar"
+                aria-label="Ayarlar"
+                className="p-1.5 rounded-lg bg-[var(--os-surface-3)] hover:bg-[var(--os-surface-4)] border border-[var(--os-border)] text-[var(--os-text)] transition-colors"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1200,10 +1364,11 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           key="flyout-notifications"
           data-testid="flyout-notifications"
           style={{
-            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 320, 260),
+            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 320, 260, vp.width, vp.height),
+            maxWidth: Math.max(240, vp.width - 24),
             boxShadow: 'var(--os-shadow)',
           }}
-          className={`fixed z-[9980] w-80 max-w-[calc(100vw-24px)] rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] p-4 space-y-3 text-[var(--os-text)] ${flyoutAnimClass}`}
+          className={`fixed z-[9980] w-80 rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] p-4 space-y-3 text-[var(--os-text)] ${flyoutAnimClass}`}
         >
           <div className="flex items-center justify-between pb-2 border-b border-[var(--os-border)]">
             <span className="text-xs font-semibold">Bildirimler</span>
@@ -1240,10 +1405,11 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           key="flyout-calendar"
           data-testid="flyout-calendar"
           style={{
-            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 304, 380),
+            ...computeAnchoredFlyoutStyle(flyoutAnchor, pos, 304, 380, vp.width, vp.height),
+            maxWidth: Math.max(240, vp.width - 24),
             boxShadow: 'var(--os-shadow)',
           }}
-          className={`fixed z-[9980] w-76 max-w-[calc(100vw-24px)] rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] p-4 space-y-4 text-[var(--os-text)] ${flyoutAnimClass}`}
+          className={`fixed z-[9980] w-76 rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] p-4 space-y-4 text-[var(--os-text)] ${flyoutAnimClass}`}
         >
           <div className="pb-3 border-b border-[var(--os-border)]">
             <div className="text-3xl font-light font-mono tracking-tight text-[var(--os-text)]">
@@ -1319,7 +1485,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
         data-dock-icon-scale={iconScale.toFixed(2)}
         style={dockStyleObj}
         onPointerMove={(e) => {
-          if (magEnabled) setDockPointer({ x: e.clientX, y: e.clientY });
+          if (magEnabled) setDockPointer(vp.toLogicalPoint(e.clientX, e.clientY));
         }}
         onPointerLeave={() => setDockPointer(null)}
         className={dockContainerClass}
@@ -1334,7 +1500,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
               : 'flex-row flex-1'
           }`}
         >
-          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos}>
+          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos} vp={vp}>
             <button
               onClick={(e) => toggleFlyout('launcher', e)}
               data-testid="dock-launcher-btn"
@@ -1360,7 +1526,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           />
 
           {/* Pinned Default Browser: Google Chrome */}
-          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos}>
+          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos} vp={vp}>
             <button
               onClick={() => {
                 if (browserWin) onToggleWindowFromTaskbar(browserWin.id);
@@ -1411,7 +1577,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           </DockMagnifySlot>
 
           {/* Pinned Real Linux Terminal */}
-          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos}>
+          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos} vp={vp}>
             <button
               onClick={() => {
                 if (terminalWin) onToggleWindowFromTaskbar(terminalWin.id);
@@ -1444,7 +1610,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           </DockMagnifySlot>
 
           {/* Pinned Linux App Store */}
-          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos}>
+          <DockMagnifySlot enabled={magEnabled} maxScale={magScale} pointer={dockPointer} pos={pos} vp={vp}>
             <button
               onClick={() => {
                 if (appStoreWin) onToggleWindowFromTaskbar(appStoreWin.id);
@@ -1501,6 +1667,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
                     maxScale={magScale}
                     pointer={dockPointer}
                     pos={pos}
+                    vp={vp}
                   >
                     <button
                       onClick={() => onToggleWindowFromTaskbar(w.id)}
@@ -1551,12 +1718,95 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           />
         )}
 
-        {/* End Section: Audio, Control Center (Theme, Virtual Desktops, Settings), Notifications, Clock */}
+        {/* End Section: Linux Workspace Pager + Multi-Display Badge + Audio, Windows Control Center, Notifications, Clock */}
         <div
           className={`flex items-center gap-1.5 shrink-0 ${
             isVertical ? 'flex-col' : 'flex-row'
           }`}
         >
+          {/* Linux GNOME/Waybar Style Workspace Pager Strip */}
+          {displayId === 1 && (
+            <div
+              data-testid="linux-workspace-pager"
+              style={{ borderColor: palette.borderColor }}
+              className={`flex ${
+                isVertical ? 'flex-col py-1 px-0.5' : 'flex-row px-1 py-0.5'
+              } items-center gap-1 rounded-xl border ${palette.chipBg} transition-colors`}
+            >
+              {desktops.slice(0, 5).map((d, idx) => {
+                const isActiveWs = d.id === currentDesktop.id;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    data-testid={`dock-workspace-pill-${d.id}`}
+                    onClick={() => {
+                      if (!isActiveWs) onSwitchDesktop(d.id);
+                    }}
+                    title={`${d.name} (${idx + 1})`}
+                    style={
+                      isActiveWs
+                        ? { backgroundColor: palette.indicatorActive }
+                        : { backgroundColor: palette.mutedColor }
+                    }
+                    className={`rounded-full transition-all duration-200 ${
+                      isVertical
+                        ? isActiveWs
+                          ? 'w-2 h-5'
+                          : 'w-2 h-2 opacity-45 hover:opacity-90'
+                        : isActiveWs
+                          ? 'h-2 w-5'
+                          : 'h-2 w-2 opacity-45 hover:opacity-90'
+                    }`}
+                  />
+                );
+              })}
+              {desktops.length > 4 && (
+                <span
+                  style={{ color: palette.mutedColor }}
+                  className="text-[10px] font-mono px-0.5"
+                >
+                  +{desktops.length - 4}
+                </span>
+              )}
+              {!isCompactDock && (
+                <button
+                  type="button"
+                  onClick={() => onCreateDesktop()}
+                  title="Yeni Çalışma Alanı Oluştur"
+                  style={{ color: palette.mutedColor }}
+                  className={`h-6 w-6 rounded-lg flex items-center justify-center transition-colors ${palette.hoverBg}`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="dock-workspaces-btn"
+                onClick={() => onOpenWorkspaceOverview?.()}
+                title="Çalışma Alanları Genel Görünümü"
+                style={{ color: palette.color }}
+                className={`h-6 w-6 rounded-lg flex items-center justify-center transition-colors ${palette.hoverBg}`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {displayId === 2 && (
+            <div
+              data-testid="secondary-display-badge"
+              style={{
+                backgroundColor: palette.indicatorActive,
+                color: palette.isLight ? '#ffffff' : '#09090b',
+              }}
+              className="px-2 py-1 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1"
+            >
+              <Monitor className="w-3 h-3" />
+              {!isVertical && <span>Ekran 2</span>}
+            </div>
+          )}
+
           {!isCompactDock && (
             <button
               onClick={onToggleMute}
@@ -1575,7 +1825,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
           <button
             onClick={(e) => toggleFlyout('controls', e)}
             data-testid="dock-controls-btn"
-            title="Kontrol Merkezi & Ayarlar"
+            title="Hızlı Ayarlar & Kontrol Merkezi"
             style={squareBtnStyle}
             className={`${btnShapeClass} flex items-center justify-center transition-colors ${
               flyout === 'controls' ? palette.activeBg : palette.hoverBg

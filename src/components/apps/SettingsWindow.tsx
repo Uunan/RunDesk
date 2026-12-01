@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeftRight,
   Check,
   Cpu,
   Gauge,
@@ -10,9 +11,11 @@ import {
   Lock,
   LogOut,
   Monitor,
+  MonitorUp,
   Moon,
   Palette,
   PanelBottom,
+  RefreshCw,
   Shield,
   Sliders,
   Sparkles,
@@ -22,6 +25,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  DEFAULT_DISPLAY_PREFERENCES,
   DEFAULT_DOCK_PREFERENCES,
   DEFAULT_LOCK_SCREEN_PREFERENCES,
   DEFAULT_MEDIA_PREFERENCES,
@@ -32,6 +36,8 @@ import {
   WALLPAPERS,
   type AuthStatus,
   type DesktopMeta,
+  type DisplayPreferences,
+  type DisplayResolutionId,
   type DockPreferences,
   type LockScreenPreferences,
   type MediaPreferences,
@@ -46,6 +52,12 @@ import { authApi, buildWallpaperUrl, systemApi } from '../../services/osBridge';
 import { WallpaperThumb } from '../desktop/WallpaperLayer';
 import { formatUptime } from '../../utils/format';
 import { MediaSettingsSection } from './MediaSettingsSection';
+import {
+  RESOLUTION_PRESETS,
+  parseDisplayResolution,
+  useDisplayViewport,
+} from '../../contexts/DisplayContext';
+import type { ScreenDetectionResult } from '../../services/multiDisplay';
 
 export const STREAM_PRESETS: Record<
   'performance' | 'balanced' | 'ultra',
@@ -189,6 +201,11 @@ interface SettingsWindowProps {
   authStatus: AuthStatus;
   currentDesktop: VirtualDesktopInfo;
   desktops: VirtualDesktopInfo[];
+  displayId?: 1 | 2;
+  secondaryConnected?: boolean;
+  screenDetection?: ScreenDetectionResult | null;
+  onDetectDisplays?: () => Promise<void> | void;
+  onOpenSecondaryDisplay?: () => void;
   onUpdatePreferences: (partial: {
     wallpaper?: string;
     customWallpaper?: string;
@@ -200,6 +217,7 @@ interface SettingsWindowProps {
     terminal?: Partial<DesktopMeta['preferences']['terminal']>;
     ui?: Partial<DesktopMeta['preferences']['ui']>;
     dock?: Partial<DockPreferences>;
+    display?: Partial<DisplayPreferences>;
     media?: Partial<MediaPreferences>;
     screensaver?: Partial<ScreensaverPreferences>;
     lockScreen?: Partial<LockScreenPreferences>;
@@ -224,6 +242,7 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
+  { id: 'display', label: 'Ekran', icon: Monitor },
   { id: 'stream', label: 'Akış & Kalite', icon: Gauge },
   { id: 'dock', label: 'Dock & Panel', icon: PanelBottom },
   { id: 'appearance', label: 'Görünüm', icon: Palette },
@@ -233,7 +252,7 @@ const NAV_ITEMS: Array<{
 ];
 
 export const SettingsWindow: React.FC<SettingsWindowProps> = ({
-  initialTab = 'stream',
+  initialTab = 'display',
   meta,
   telemetry,
   pingMs,
@@ -244,6 +263,11 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
   authStatus,
   currentDesktop,
   desktops,
+  displayId = 1,
+  secondaryConnected = false,
+  screenDetection = null,
+  onDetectDisplays,
+  onOpenSecondaryDisplay,
   onUpdatePreferences,
   onToggleTheme,
   onTriggerWallpaperUpload,
@@ -259,6 +283,7 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
   onLogout,
   onNotify,
 }) => {
+  const vp = useDisplayViewport();
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
   const [sysInfo, setSysInfo] = useState<SystemInfoResponse | null>(null);
   const [newPassword, setNewPassword] = useState('');
@@ -273,6 +298,10 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
   const dock: DockPreferences = {
     ...DEFAULT_DOCK_PREFERENCES,
     ...(meta.preferences.dock || {}),
+  };
+  const displayPrefs: DisplayPreferences = {
+    ...DEFAULT_DISPLAY_PREFERENCES,
+    ...(meta.preferences.display || {}),
   };
   const terminal = {
     ...DEFAULT_TERMINAL_PREFERENCES,
@@ -312,6 +341,15 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
         ...partial,
         ...(markCustom ? { preset: 'custom' } : {}),
       },
+    });
+  };
+
+  const updateDisplay = (partial: Partial<DisplayPreferences>, syncStreamFps?: number) => {
+    onUpdatePreferences({
+      display: partial,
+      ...(typeof syncStreamFps === 'number'
+        ? { stream: { x11Fps: syncStreamFps, preset: 'custom' } }
+        : {}),
     });
   };
 
@@ -369,6 +407,15 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
     ? buildWallpaperUrl(meta.preferences.customWallpaper)
     : undefined;
 
+  const detectedScreens = screenDetection?.screens || [];
+  const physicalPixels = Math.max(1, vp.realWidth * vp.realHeight);
+  const logicalPixels = Math.max(1, vp.width * vp.height);
+  const pixelSavingPct = Math.round(((physicalPixels - logicalPixels) / physicalPixels) * 100);
+  const isResBoosted = pixelSavingPct >= 8;
+  const activeResKey: DisplayResolutionId =
+    displayId === 2 ? displayPrefs.secondaryResolution : displayPrefs.resolution;
+  const parsedActiveRes = parseDisplayResolution(activeResKey);
+
   return (
     <div
       data-testid="settings-window"
@@ -407,6 +454,300 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
       {/* Main Content */}
       <main className="flex-1 min-w-0 overflow-y-auto px-6 py-5">
         <div className="max-w-xl mx-auto space-y-5">
+          {/* 0. DISPLAY & MULTI-MONITOR — Ekran Ayarları */}
+          {activeTab === 'display' && (
+            <div className="space-y-5 max-w-3xl">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight">Ekran</h2>
+                  <p className="text-xs text-[var(--os-text-muted)]">
+                    Monitörler, çözünürlük, ölçek ve gece ışığı
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="detect-displays-btn"
+                    onClick={() => onDetectDisplays?.()}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--os-surface-2)] hover:bg-[var(--os-surface-3)] border border-[var(--os-border)] text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    Algıla
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="toggle-secondary-display-btn"
+                    onClick={onOpenSecondaryDisplay}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                      secondaryConnected
+                        ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25'
+                        : 'bg-blue-500 hover:bg-blue-600 text-white'
+                    }`}
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    {secondaryConnected ? '2. Ekran Açık' : '2. Ekranı Aç'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-[var(--os-surface-2)] border border-[var(--os-border)] flex flex-col items-center gap-3">
+                <div
+                  className={`flex items-center justify-center gap-3 ${
+                    displayPrefs.multiMonitorLayout === 'extend-left' ? 'flex-row-reverse' : 'flex-row'
+                  }`}
+                >
+                  <div className="w-36 h-20 rounded-lg border-2 border-blue-500 bg-blue-500/10 flex flex-col items-center justify-center shadow-sm">
+                    <span className="text-base font-bold text-blue-400">1</span>
+                    <span className="text-[10px] font-mono text-[var(--os-text-muted)]">
+                      {vp.width}×{vp.height}
+                    </span>
+                  </div>
+                  <div
+                    className={`w-28 h-16 rounded-lg border flex flex-col items-center justify-center transition-colors ${
+                      secondaryConnected
+                        ? 'border-emerald-500/70 bg-emerald-500/10'
+                        : 'border-dashed border-[var(--os-border-strong)] bg-[var(--os-bg)]/40 opacity-70'
+                    }`}
+                  >
+                    <span className="text-sm font-semibold">2</span>
+                    <span className="text-[10px] text-[var(--os-text-muted)]">
+                      {secondaryConnected ? 'Bağlı' : 'Kapalı'}
+                    </span>
+                  </div>
+                </div>
+                {screenDetection?.note && (
+                  <div className="text-[11px] text-[var(--os-text-muted)] text-center">
+                    {screenDetection?.note}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--os-text-muted)] px-1">
+                  Parlaklık ve renk
+                </div>
+                <div className="rounded-xl bg-[var(--os-surface-2)] border border-[var(--os-border)] divide-y divide-[var(--os-border)]">
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Sun className="w-4 h-4 text-[var(--os-text-muted)] shrink-0" />
+                      <div>
+                        <div className="text-xs font-medium">Parlaklık</div>
+                        <div className="text-[11px] text-[var(--os-text-muted)]">
+                          Ekran parlaklığı seviyesi
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5 w-48 shrink-0">
+                      <input
+                        type="range"
+                        min={40}
+                        max={100}
+                        value={brightness}
+                        onChange={(e) => onChangeBrightness(Number(e.target.value))}
+                        className="w-full accent-blue-500 cursor-pointer"
+                      />
+                      <span className="text-xs font-mono w-9 text-right">%{brightness}</span>
+                    </div>
+                  </div>
+
+                  <div className="px-4 py-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Moon className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div>
+                          <div className="text-xs font-medium">Gece ışığı</div>
+                          <div className="text-[11px] text-[var(--os-text-muted)]">
+                            Mavi ışığı azaltmak için sıcak tonlar kullanır
+                          </div>
+                        </div>
+                      </div>
+                      <Toggle
+                        data-testid="toggle-night-light"
+                        checked={displayPrefs.nightLight}
+                        onChange={(v) => updateDisplay({ nightLight: v })}
+                      />
+                    </div>
+                    {displayPrefs.nightLight && (
+                      <div className="flex items-center gap-3 pl-7">
+                        <span className="text-[11px] text-[var(--os-text-muted)] shrink-0">
+                          Sıcaklık
+                        </span>
+                        <input
+                          type="range"
+                          min={10}
+                          max={80}
+                          value={displayPrefs.nightLightStrength}
+                          onChange={(e) =>
+                            updateDisplay({ nightLightStrength: Number(e.target.value) })
+                          }
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                        <span className="text-[11px] font-mono w-9 text-right">
+                          %{displayPrefs.nightLightStrength}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-semibold text-[var(--os-text-muted)]">
+                    Ölçek ve düzen
+                  </span>
+                  <span
+                    data-testid="display-perf-badge"
+                    className={`text-[11px] font-mono ${
+                      pixelSavingPct > 0 ? 'text-emerald-400' : 'text-[var(--os-text-muted)]'
+                    }`}
+                  >
+                    {vp.width}×{vp.height}
+                    {pixelSavingPct > 0 ? ` · -%${pixelSavingPct} Piksel Yükü` : ''}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[var(--os-surface-2)] border border-[var(--os-border)] divide-y divide-[var(--os-border)]">
+                  <div className="px-4 py-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-medium">Ekran çözünürlüğü</div>
+                        <div className="text-[11px] text-[var(--os-text-muted)]">
+                          Düşük çözünürlük video ve X11 akış hızını artırır
+                        </div>
+                      </div>
+                      <select
+                        data-testid="display-resolution-select"
+                        value={displayPrefs.resolution}
+                        onChange={(e) =>
+                          updateDisplay({ resolution: e.target.value as DisplayResolutionId })
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-[var(--os-bg)] border border-[var(--os-border)] text-xs font-mono outline-none"
+                      >
+                        {RESOLUTION_PRESETS.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { id: 'auto', label: 'Otomatik' },
+                          { id: '1920x1080', label: '1080p' },
+                          { id: '1600x900', label: '900p' },
+                          { id: '1280x720', label: '720p Hız' },
+                        ] as { id: DisplayResolutionId; label: string }[]
+                      ).map((chip) => (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          data-testid={`res-chip-${chip.id}`}
+                          onClick={() => updateDisplay({ resolution: chip.id })}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                            displayPrefs.resolution === chip.id
+                              ? 'bg-blue-500/15 border-blue-500 text-blue-400'
+                              : 'bg-[var(--os-bg)] border-[var(--os-border)] text-[var(--os-text-muted)] hover:text-[var(--os-text)]'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-medium">Ölçek</div>
+                      <div className="text-[11px] text-[var(--os-text-muted)]">
+                        Metin ve pencere boyutu
+                      </div>
+                    </div>
+                    <select
+                      value={displayPrefs.uiScale}
+                      onChange={(e) => updateDisplay({ uiScale: Number(e.target.value) })}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--os-bg)] border border-[var(--os-border)] text-xs font-mono outline-none"
+                    >
+                      {[0.85, 1, 1.15, 1.25].map((sc) => (
+                        <option key={sc} value={sc}>
+                          %{Math.round(sc * 100)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-medium">Sığdırma modu</div>
+                      <div className="text-[11px] text-[var(--os-text-muted)]">
+                        Küçük çözünürlüğü ekrana yay veya ortala
+                      </div>
+                    </div>
+                    <div className="flex rounded-lg border border-[var(--os-border)] overflow-hidden text-[11px]">
+                      {(['fit', 'center'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => updateDisplay({ scalingMode: mode })}
+                          className={`px-3 py-1 font-medium transition-colors ${
+                            displayPrefs.scalingMode === mode
+                              ? 'bg-blue-500 text-white'
+                              : 'bg-[var(--os-bg)] text-[var(--os-text-muted)]'
+                          }`}
+                        >
+                          {mode === 'fit' ? 'Sığdır' : 'Ortala'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-medium">Yenileme hızı</div>
+                      <div className="text-[11px] text-[var(--os-text-muted)]">
+                        X11 akış kare hızı hedefi
+                      </div>
+                    </div>
+                    <select
+                      value={displayPrefs.refreshRate}
+                      onChange={(e) =>
+                        (() => { const hz = Number(e.target.value) as 30 | 45 | 60; updateDisplay({ refreshRate: hz }); onUpdatePreferences({ stream: { x11Fps: hz } }); })()
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--os-bg)] border border-[var(--os-border)] text-xs font-mono outline-none"
+                    >
+                      <option value={30}>30 Hz</option>
+                      <option value={45}>45 Hz</option>
+                      <option value={60}>60 Hz</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--os-text-muted)] px-1">
+                  İlgili ayarlar
+                </div>
+                <div className="rounded-xl bg-[var(--os-surface-2)] border border-[var(--os-border)] divide-y divide-[var(--os-border)]">
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="text-xs font-medium">2. Ekran konumu</div>
+                    <select
+                      value={displayPrefs.multiMonitorLayout}
+                      onChange={(e) =>
+                        updateDisplay({
+                          multiMonitorLayout: e.target.value as 'extend-right' | 'extend-left',
+                        })
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--os-bg)] border border-[var(--os-border)] text-xs outline-none"
+                    >
+                      <option value="extend-right">Sağda</option>
+                      <option value="extend-left">Solda</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 1. STREAM & QUALITY — Minimal GeForce NOW Style */}
           {activeTab === 'stream' && (
             <>
@@ -1374,17 +1715,6 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                     />
                   </div>
                 </div>
-
-                <Row
-                  label="Tam Ekran Bildirimi"
-                  tip="Açılışta sağ üstte çıkan tam ekran öneri kartını gösterir."
-                  right={
-                    <Toggle
-                      checked={ui.showFullscreenNotice}
-                      onChange={(v) => onUpdatePreferences({ ui: { showFullscreenNotice: v } })}
-                    />
-                  }
-                />
               </div>
             </>
           )}

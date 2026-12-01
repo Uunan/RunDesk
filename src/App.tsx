@@ -1,8 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { WorkspaceOverview } from './components/desktop/WorkspaceOverview';
+import { RestartSplashOverlay } from './components/desktop/DesktopOverlays';
 import { flushSync } from 'react-dom';
 import { CheckCircle2, Info, TriangleAlert, X } from 'lucide-react';
 import {
   DEFAULT_BROWSER_PREFERENCES,
+  DEFAULT_DISPLAY_PREFERENCES,
   DEFAULT_DOCK_PREFERENCES,
   DEFAULT_LOCK_SCREEN_PREFERENCES,
   DEFAULT_MEDIA_PREFERENCES,
@@ -14,6 +17,7 @@ import {
   type AuthStatus,
   type ClipboardState,
   type DesktopMeta,
+  type DisplayPreferences,
   type DockPreferences,
   type LinuxAppInfo,
   type LinuxRuntimeStatus,
@@ -31,6 +35,14 @@ import {
 } from './types/os';
 import { appsApi, authApi, buildRawFileUrl, setBridgeDesktopId, vfsApi } from './services/osBridge';
 import { remoteAudio } from './services/audioPlayer';
+import { DisplayProvider, computeDisplayViewport, RESOLUTION_PRESETS } from './contexts/DisplayContext';
+import {
+  createMultiDisplayChannel,
+  detectPhysicalDisplays,
+  openSecondaryDisplayWindow,
+  type MultiDisplaySyncMessage,
+  type ScreenDetectionResult,
+} from './services/multiDisplay';
 import { WallpaperLayer } from './components/desktop/WallpaperLayer';
 import { DesktopCanvas } from './components/desktop/DesktopCanvas';
 import { WindowFrame } from './components/desktop/WindowFrame';
@@ -42,7 +54,6 @@ import {
   isHtmlExtension,
   type OpenWithTargetId,
 } from './utils/openWith';
-import { FullscreenNotice } from './components/desktop/FullscreenNotice';
 import { Taskbar } from './components/taskbar/Taskbar';
 import { copyTextToHostClipboard } from './utils/clipboardBridge';
 import { translateFolderDisplayName } from './utils/format';
@@ -113,6 +124,7 @@ const DEFAULT_META: DesktopMeta = {
     terminal: { ...DEFAULT_TERMINAL_PREFERENCES },
     ui: { ...DEFAULT_UI_PREFERENCES },
     dock: { ...DEFAULT_DOCK_PREFERENCES },
+    display: { ...DEFAULT_DISPLAY_PREFERENCES },
     media: { ...DEFAULT_MEDIA_PREFERENCES },
     screensaver: { ...DEFAULT_SCREENSAVER_PREFERENCES },
     lockScreen: { ...DEFAULT_LOCK_SCREEN_PREFERENCES },
@@ -123,6 +135,12 @@ function readInitialDesktopId(): string {
   if (typeof window === 'undefined') return 'main';
   const params = new URLSearchParams(window.location.search);
   return params.get('desktop') || 'main';
+}
+
+function readInitialDisplayId(): 1 | 2 {
+  if (typeof window === 'undefined') return 1;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('display') === '2' ? 2 : 1;
 }
 
 function loadCachedMeta(desktopId: string): { meta: DesktopMeta; fromCache: boolean } {
@@ -149,6 +167,7 @@ function loadCachedMeta(desktopId: string): { meta: DesktopMeta; fromCache: bool
           terminal: { ...DEFAULT_TERMINAL_PREFERENCES, ...(p.terminal || {}) },
           ui: { ...DEFAULT_UI_PREFERENCES, ...(p.ui || {}) },
           dock: { ...DEFAULT_DOCK_PREFERENCES, ...(p.dock || {}) },
+          display: { ...DEFAULT_DISPLAY_PREFERENCES, ...(p.display || {}) },
           media: { ...DEFAULT_MEDIA_PREFERENCES, ...(p.media || {}) },
           screensaver: { ...DEFAULT_SCREENSAVER_PREFERENCES, ...(p.screensaver || {}) },
           lockScreen: { ...DEFAULT_LOCK_SCREEN_PREFERENCES, ...(p.lockScreen || {}) },
@@ -173,6 +192,10 @@ export default function App() {
     authenticated: true,
     serverName: 'TamgaVDesktop',
   });
+
+  const [displayId] = useState<1 | 2>(() => readInitialDisplayId());
+  const displayIdRef = useRef<1 | 2>(displayId);
+  displayIdRef.current = displayId;
 
   const [desktopId, setDesktopId] = useState<string>(() => {
     const initial = readInitialDesktopId();
@@ -200,6 +223,8 @@ export default function App() {
   const [lockClock, setLockClock] = useState(() => new Date());
   const [screensaverActive, setScreensaverActive] = useState(false);
   const [screensaverIsPreview, setScreensaverIsPreview] = useState(false);
+  const [workspaceOverviewOpen, setWorkspaceOverviewOpen] = useState(false);
+  const [restartingStage, setRestartingStage] = useState<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
   const screensaverStartedAtRef = useRef<number>(0);
 
@@ -232,6 +257,39 @@ export default function App() {
   const initialHydration = useMemo(() => loadCachedMeta(desktopId), []);
   const [meta, setMeta] = useState<DesktopMeta>(() => initialHydration.meta);
   const [prefsReady, setPrefsReady] = useState<boolean>(() => initialHydration.fromCache);
+
+  const [realViewport, setRealViewport] = useState<{ width: number; height: number }>(() =>
+    typeof window === 'undefined'
+      ? { width: 1280, height: 800 }
+      : { width: window.innerWidth, height: window.innerHeight }
+  );
+  useEffect(() => {
+    const onResize = () => {
+      setRealViewport({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const vp = useMemo(
+    () =>
+      computeDisplayViewport(
+        realViewport.width,
+        realViewport.height,
+        meta.preferences.display,
+        displayId
+      ),
+    [realViewport.width, realViewport.height, meta.preferences.display, displayId]
+  );
+  const vpRef = useRef(vp);
+  vpRef.current = vp;
+
+  const [screenDetection, setScreenDetection] = useState<ScreenDetectionResult | null>(null);
+  const [secondaryConnected, setSecondaryConnected] = useState(false);
+  const secondaryLastSeenRef = useRef<number>(0);
+  const secondaryPopupRef = useRef<Window | null>(null);
+  const displayChannelRef = useRef<ReturnType<typeof createMultiDisplayChannel> | null>(null);
+
   const [selectedDesktopPaths, setSelectedDesktopPaths] = useState<string[]>([]);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
@@ -271,6 +329,7 @@ export default function App() {
     terminal?: Partial<DesktopMeta['preferences']['terminal']>;
     ui?: Partial<DesktopMeta['preferences']['ui']>;
     dock?: Partial<DockPreferences>;
+    display?: Partial<DisplayPreferences>;
     media?: Partial<MediaPreferences>;
     screensaver?: Partial<ScreensaverPreferences>;
     lockScreen?: Partial<LockScreenPreferences>;
@@ -485,88 +544,209 @@ export default function App() {
     }
   }, []);
 
+  const handleDetectDisplays = useCallback(async () => {
+    const res = await detectPhysicalDisplays(true);
+    setScreenDetection(res);
+    pushToast(
+      res.screens.length > 1 ? `${res.screens.length} Ekran Algılandı` : 'Ekran Algılama',
+      res.note,
+      res.screens.length > 1 ? 'success' : 'info'
+    );
+  }, [pushToast]);
+
+  const handleOpenSecondaryDisplay = useCallback(() => {
+    const layout = meta.preferences.display?.multiMonitorLayout || 'extend-right';
+    const win = openSecondaryDisplayWindow(desktopId, screenDetection?.screens, layout);
+    if (!win) {
+      pushToast(
+        'Açılır Pencere Engellendi',
+        'Tarayıcı yeni ekran penceresini engelledi; açılır pencere izni verin veya ?display=2 sekmesi açın.',
+        'warning'
+      );
+      return;
+    }
+    secondaryPopupRef.current = win;
+    setSecondaryConnected(true);
+    secondaryLastSeenRef.current = Date.now();
+  }, [desktopId, screenDetection?.screens, meta.preferences.display?.multiMonitorLayout, pushToast]);
+
+  const getCenteredWindowRect = useCallback(
+    (prefW: number, prefH: number, offset = 0, reserveBottom = 76) => {
+      const curVp = vpRef.current;
+      const vw = curVp.width;
+      const vh = Math.max(320, curVp.height - reserveBottom);
+      const width = Math.min(prefW, Math.max(300, vw - 36));
+      const height = Math.min(prefH, Math.max(220, vh - 32));
+      return {
+        vw,
+        vh,
+        width,
+        height,
+        x: Math.max(18, Math.round((vw - width) / 2) + offset),
+        y: Math.max(18, Math.round((vh - height) / 2) + offset),
+      };
+    },
+    []
+  );
+
   const focusWindow = useCallback((id: string) => {
     const z = ++nextZRef.current;
     setWindows((prev) =>
       prev.map((w) => (w.id === id ? { ...w, minimized: false, zIndex: z } : w))
     );
     setFocusedWindowId(id);
+    if (displayIdRef.current === 2) {
+      displayChannelRef.current?.post({ kind: 'window_cmd', action: 'focus', winId: id });
+    }
   }, []);
 
-  const openFolderWindow = useCallback((folderPath: string) => {
-    const z = ++nextZRef.current;
-    let targetId = '';
-    setWindows((prev) => {
-      const existing = prev.find((w) => w.kind === 'folder' && w.folderPath === folderPath);
-      if (existing) {
-        targetId = existing.id;
-        return prev.map((w) =>
-          w.id === existing.id ? { ...w, minimized: false, zIndex: z } : w
-        );
-      }
-      const offset = (prev.length % 5) * 24;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(900, vw - 36);
-      const height = Math.min(580, vh - 36);
-      targetId = `win-folder-${Date.now()}`;
-      return [
-        ...prev,
-        {
-          id: targetId,
-          kind: 'folder',
-          title: translateFolderDisplayName(
-            folderPath,
-            folderPath.split('/').filter(Boolean).pop() || 'Klasör'
-          ),
-          folderPath,
-          x: Math.max(18, Math.round((vw - width) / 2) + offset - 24),
-          y: Math.max(18, Math.round((vh - height) / 2) + offset - 18),
-          width,
-          height,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
-    });
-    if (targetId) setFocusedWindowId(targetId);
+  const minimizeWindowById = useCallback((id: string) => {
+    setWindows((prev) => prev.map((w) => (w.id === id ? { ...w, minimized: true } : w)));
+    setFocusedWindowId((prev) => (prev === id ? null : prev));
+    if (displayIdRef.current === 2) {
+      displayChannelRef.current?.post({ kind: 'window_cmd', action: 'minimize', winId: id });
+    }
   }, []);
+
+  const toggleMaximizeWindowById = useCallback((id: string) => {
+    setWindows((prev) =>
+      prev.map((w) => (w.id === id ? { ...w, maximized: !w.maximized, snap: null } : w))
+    );
+    if (displayIdRef.current === 2) {
+      displayChannelRef.current?.post({ kind: 'window_cmd', action: 'toggleMaximize', winId: id });
+    }
+  }, []);
+
+  const updateWindowBoundsById = useCallback((id: string, bounds: Partial<OSWindow>) => {
+    setWindows((prev) => prev.map((w) => (w.id === id ? { ...w, ...bounds } : w)));
+    if (displayIdRef.current === 2) {
+      displayChannelRef.current?.post({
+        kind: 'window_cmd',
+        action: 'updateBounds',
+        winId: id,
+        bounds,
+      });
+    }
+  }, []);
+
+  const handleMoveWindowToDisplay = useCallback(
+    (winId: string, targetDisplay: 1 | 2) => {
+      if (targetDisplay === 2 && displayIdRef.current === 1 && !secondaryConnected) {
+        handleOpenSecondaryDisplay();
+      }
+      setWindows((prev) =>
+        prev.map((w) => {
+          if (w.id !== winId) return w;
+          const curVp = vpRef.current;
+          const nextW = Math.min(w.width, Math.max(360, curVp.width - 48));
+          const nextH = Math.min(w.height, Math.max(260, curVp.height - 96));
+          return {
+            ...w,
+            displayId: targetDisplay,
+            maximized: false,
+            snap: null,
+            minimized: false,
+            x: 42,
+            y: 36,
+            width: nextW,
+            height: nextH,
+          };
+        })
+      );
+      if (displayIdRef.current === 2) {
+        displayChannelRef.current?.post({
+          kind: 'window_cmd',
+          action: 'moveDisplay',
+          winId,
+          targetDisplayId: targetDisplay,
+        });
+      }
+      pushToast('Pencere Taşındı', `Pencere Ekran ${targetDisplay}'e aktarıldı.`, 'info');
+    },
+    [secondaryConnected, handleOpenSecondaryDisplay, pushToast]
+  );
+
+  const upsertWindow = useCallback((win: OSWindow) => {
+    setWindows((prev) => {
+      if (prev.some((w) => w.id === win.id)) {
+        return prev.map((w) => (w.id === win.id ? win : w));
+      }
+      return [...prev, win];
+    });
+    if (displayIdRef.current === 2) {
+      displayChannelRef.current?.post({ kind: 'window_upsert', win });
+    }
+  }, []);
+
+  const openFolderWindow = useCallback(
+    (folderPath: string) => {
+      const z = ++nextZRef.current;
+      const existing = windowsRef.current.find(
+        (w) => w.kind === 'folder' && w.folderPath === folderPath
+      );
+      if (existing) {
+        if ((existing.displayId || 1) !== displayIdRef.current) {
+          handleMoveWindowToDisplay(existing.id, displayIdRef.current);
+        }
+        focusWindow(existing.id);
+        return;
+      }
+      const offset = (windowsRef.current.length % 5) * 24;
+      const rect = getCenteredWindowRect(900, 580, offset - 20);
+      const targetId = `win-folder-${Date.now()}`;
+      const newWin: OSWindow = {
+        id: targetId,
+        kind: 'folder',
+        title: translateFolderDisplayName(
+          folderPath,
+          folderPath.split('/').filter(Boolean).pop() || 'Klasör'
+        ),
+        folderPath,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
+      };
+      upsertWindow(newWin);
+      setFocusedWindowId(targetId);
+    },
+    [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, upsertWindow]
+  );
 
   const openChromiumWindow = useCallback(
     (initialUrl?: string) => {
       remoteAudio.ensureContext();
       const z = ++nextZRef.current;
       const id = 'win-chromium-main';
-      const wasOpen = windowsRef.current.some((w) => w.kind === 'browser');
-      setWindows((prev) => {
-        const existing = prev.find((w) => w.kind === 'browser');
-        if (existing) {
-          return prev.map((w) =>
-            w.id === existing.id ? { ...w, minimized: false, zIndex: z } : w
-          );
+      const existing = windowsRef.current.find((w) => w.kind === 'browser');
+      const wasOpen = Boolean(existing);
+      if (existing) {
+        if ((existing.displayId || 1) !== displayIdRef.current) {
+          handleMoveWindowToDisplay(existing.id, displayIdRef.current);
         }
-        const vw = window.innerWidth;
-        const vh = window.innerHeight - 76;
-        const width = Math.min(1160, vw - 36);
-        const height = Math.min(730, vh - 28);
-        return [
-          ...prev,
-          {
-            id,
-            kind: 'browser',
-            title: 'Chromium',
-            x: Math.max(18, Math.round((vw - width) / 2)),
-            y: Math.max(18, Math.round((vh - height) / 2)),
-            width,
-            height,
-            minimized: false,
-            maximized: false,
-            zIndex: z,
-          },
-        ];
-      });
-      setFocusedWindowId(id);
+        focusWindow(existing.id);
+      } else {
+        const rect = getCenteredWindowRect(1160, 730, 0);
+        const newWin: OSWindow = {
+          id,
+          kind: 'browser',
+          title: 'Chromium',
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+          minimized: false,
+          maximized: false,
+          zIndex: z,
+          displayId: displayIdRef.current,
+        };
+        upsertWindow(newWin);
+        setFocusedWindowId(id);
+      }
       if (initialUrl) {
         sendWs({ type: 'browser_new_tab', url: initialUrl });
       } else if (!wasOpen) {
@@ -582,107 +762,154 @@ export default function App() {
         }
       }
     },
-    [sendWs, meta.preferences.browser?.defaultUrl]
+    [
+      sendWs,
+      meta.preferences.browser?.defaultUrl,
+      focusWindow,
+      getCenteredWindowRect,
+      handleMoveWindowToDisplay,
+      upsertWindow,
+    ]
   );
 
-  const openTerminalWindow = useCallback((cwdPath?: string) => {
-    const z = ++nextZRef.current;
-    const sessionId = `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const id = `win-${sessionId}`;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight - 76;
-    const width = Math.min(820, vw - 36);
-    const height = Math.min(520, vh - 36);
-    const normCwd = cwdPath || '/Desktop';
-    const title = normCwd && normCwd !== '/Desktop' ? `Uç Birim — ${normCwd}` : 'Uç Birim';
-    setWindows((prev) => {
-      const offset = (prev.length % 5) * 24;
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'terminal',
-          title,
-          terminalSessionId: sessionId,
-          terminalCwd: normCwd,
-          x: Math.max(18, Math.round((vw - width) / 2) + offset - 20),
-          y: Math.max(18, Math.round((vh - height) / 2) + offset - 20),
-          width,
-          height,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
-    });
-    setFocusedWindowId(id);
-  }, []);
+  const openTerminalWindow = useCallback(
+    (cwdPath?: string) => {
+      const z = ++nextZRef.current;
+      const sessionId = `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const id = `win-${sessionId}`;
+      const offset = (windowsRef.current.length % 5) * 24;
+      const rect = getCenteredWindowRect(820, 520, offset - 20);
+      const normCwd = cwdPath || '/Desktop';
+      const title = normCwd && normCwd !== '/Desktop' ? `Uç Birim — ${normCwd}` : 'Uç Birim';
+      const newWin: OSWindow = {
+        id,
+        kind: 'terminal',
+        title,
+        terminalSessionId: sessionId,
+        terminalCwd: normCwd,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
+      };
+      upsertWindow(newWin);
+      setFocusedWindowId(id);
+    },
+    [getCenteredWindowRect, upsertWindow]
+  );
 
-  const openSettingsWindow = useCallback((initialTab: SettingsTabId = 'stream') => {
-    const z = ++nextZRef.current;
-    const id = 'win-settings';
-    setWindows((prev) => {
-      const existing = prev.find((w) => w.id === id);
+  const handleHardReset = useCallback(async () => {
+    const started = Date.now();
+    setRestartingStage("Uygulamalar ve oturum sıfırlanıyor...");
+    setWindows([]);
+    setFocusedWindowId(null);
+    setWorkspaceOverviewOpen(false);
+    try {
+      await fetch(`/api/system/hard-reset?desktop=${encodeURIComponent(currentDesktop.id)}`, {
+        method: "POST",
+      });
+    } catch {}
+    setRestartingStage("Masaüstü hazırlanıyor...");
+    await Promise.allSettled([refreshVfs(), refreshApps()]);
+    for (let i = 0; i < 10; i++) {
+      try {
+        const res = await fetch(`/api/health?cb=${Date.now()}`);
+        if (res.ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const elapsed = Date.now() - started;
+    if (elapsed < 1200) {
+      await new Promise((r) => setTimeout(r, 1200 - elapsed));
+    }
+    setRestartingStage("Masaüstü hazır");
+    await new Promise((r) => setTimeout(r, 280));
+    setRestartingStage(null);
+  }, [currentDesktop.id, refreshApps, refreshVfs]);
+
+  const openSettingsWindow = useCallback(
+    (initialTab: SettingsTabId = 'display') => {
+      const z = ++nextZRef.current;
+      const id = 'win-settings';
+      const existing = windowsRef.current.find((w) => w.id === id);
       if (existing) {
-        return prev.map((w) =>
-          w.id === id ? { ...w, minimized: false, zIndex: z, settingsTab: initialTab } : w
+        setWindows((prev) =>
+          prev.map((w) =>
+            w.id === id
+              ? {
+                  ...w,
+                  minimized: false,
+                  zIndex: z,
+                  settingsTab: initialTab,
+                  displayId: displayIdRef.current,
+                }
+              : w
+          )
         );
+        if (displayIdRef.current === 2) {
+          displayChannelRef.current?.post({
+            kind: 'window_cmd',
+            action: 'updateBounds',
+            winId: id,
+            bounds: { settingsTab: initialTab, displayId: 2, minimized: false },
+          });
+        }
+        setFocusedWindowId(id);
+        return;
       }
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(880, vw - 36);
-      const height = Math.min(620, vh - 32);
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'settings',
-          title: 'Ayarlar',
-          settingsTab: initialTab,
-          x: Math.max(18, Math.round((vw - width) / 2)),
-          y: Math.max(18, Math.round((vh - height) / 2)),
-          width,
-          height,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
-    });
-    setFocusedWindowId(id);
-  }, []);
+      const rect = getCenteredWindowRect(880, 620, 0);
+      upsertWindow({
+        id,
+        kind: 'settings',
+        title: 'Ayarlar',
+        settingsTab: initialTab,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
+      });
+      setFocusedWindowId(id);
+    },
+    [getCenteredWindowRect, upsertWindow]
+  );
 
   const openAppStoreWindow = useCallback(() => {
     const z = ++nextZRef.current;
     const id = 'win-app-store';
-    setWindows((prev) => {
-      const existing = prev.find((w) => w.id === id);
-      if (existing) {
-        return prev.map((w) => (w.id === id ? { ...w, minimized: false, zIndex: z } : w));
+    const existing = windowsRef.current.find((w) => w.id === id);
+    if (existing) {
+      if ((existing.displayId || 1) !== displayIdRef.current) {
+        handleMoveWindowToDisplay(existing.id, displayIdRef.current);
       }
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(960, vw - 36);
-      const height = Math.min(660, vh - 36);
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'app-store',
-          title: 'Uygulamalar',
-          x: Math.max(18, Math.round((vw - width) / 2)),
-          y: Math.max(18, Math.round((vh - height) / 2)),
-          width,
-          height,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
+      focusWindow(id);
+      refreshApps();
+      return;
+    }
+    const rect = getCenteredWindowRect(960, 660, 0);
+    upsertWindow({
+      id,
+      kind: 'app-store',
+      title: 'Uygulamalar',
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      minimized: false,
+      maximized: false,
+      zIndex: z,
+      displayId: displayIdRef.current,
     });
     setFocusedWindowId(id);
     refreshApps();
-  }, [refreshApps]);
+  }, [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, refreshApps, upsertWindow]);
 
   const openVSCodeWindow = useCallback(
     (opts?: {
@@ -692,53 +919,44 @@ export default function App() {
       height?: number;
       forceNew?: boolean;
     }) => {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(opts?.width || 1160, vw - 36);
-      const height = Math.min(opts?.height || 720, vh - 32);
       const z = ++nextZRef.current;
-
       if (!opts?.forceNew && !opts?.url) {
         const existing = windowsRef.current.find((w) => w.kind === 'vscode');
         if (existing) {
-          setWindows((prev) =>
-            prev.map((w) => (w.id === existing.id ? { ...w, minimized: false, zIndex: z } : w))
-          );
-          setFocusedWindowId(existing.id);
+          if ((existing.displayId || 1) !== displayIdRef.current) {
+            handleMoveWindowToDisplay(existing.id, displayIdRef.current);
+          }
+          focusWindow(existing.id);
           return;
         }
       }
-
+      const offset = (windowsRef.current.filter((w) => w.kind === 'vscode').length % 5) * 26;
+      const rect = getCenteredWindowRect(opts?.width || 1160, opts?.height || 720, offset);
       const id =
         !opts?.forceNew && !opts?.url
           ? 'win-vscode-main'
           : `win-vscode-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
 
-      setWindows((prev) => {
-        const offset = (prev.filter((w) => w.kind === 'vscode').length % 5) * 26;
-        return [
-          ...prev,
-          {
-            id,
-            kind: 'vscode',
-            title: 'Visual Studio Code Web',
-            appId: 'vscode-web',
-            appIconName: 'vscode-web',
-            folderPath: opts?.folderPath || '/Projects',
-            vscodeUrl: opts?.url,
-            x: Math.max(18, Math.round((vw - width) / 2) + offset),
-            y: Math.max(18, Math.round((vh - height) / 2) + offset),
-            width,
-            height,
-            minimized: false,
-            maximized: false,
-            zIndex: z,
-          },
-        ];
+      upsertWindow({
+        id,
+        kind: 'vscode',
+        title: 'Visual Studio Code Web',
+        appId: 'vscode-web',
+        appIconName: 'vscode-web',
+        folderPath: opts?.folderPath || '/Projects',
+        vscodeUrl: opts?.url,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
       });
       setFocusedWindowId(id);
     },
-    []
+    [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, upsertWindow]
   );
 
   const syncClipboardAcrossDesktop = useCallback(
@@ -758,12 +976,7 @@ export default function App() {
       iconName?: string;
       forceNew?: boolean;
     }) => {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(1160, vw - 36);
-      const height = Math.min(735, vh - 32);
       const z = ++nextZRef.current;
-
       if (!opts.forceNew) {
         const existing = windowsRef.current.find(
           (w) =>
@@ -771,43 +984,37 @@ export default function App() {
             ((opts.appId && w.appId === opts.appId) || w.webAppUrl === opts.url)
         );
         if (existing) {
-          setWindows((prev) =>
-            prev.map((w) =>
-              w.id === existing.id ? { ...w, minimized: false, zIndex: z } : w
-            )
-          );
-          setFocusedWindowId(existing.id);
+          if ((existing.displayId || 1) !== displayIdRef.current) {
+            handleMoveWindowToDisplay(existing.id, displayIdRef.current);
+          }
+          focusWindow(existing.id);
           return;
         }
       }
-
+      const offset = (windowsRef.current.filter((w) => w.kind === 'web-app').length % 5) * 24;
+      const rect = getCenteredWindowRect(1160, 735, offset);
       const id = `win-webapp-${opts.appId || 'custom'}-${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 5)}`;
-      setWindows((prev) => {
-        const offset = (prev.filter((w) => w.kind === 'web-app').length % 5) * 24;
-        return [
-          ...prev,
-          {
-            id,
-            kind: 'web-app',
-            title: opts.title,
-            appId: opts.appId || 'web-app',
-            appIconName: opts.iconName || opts.appId || 'chrome',
-            webAppUrl: opts.url,
-            x: Math.max(18, Math.round((vw - width) / 2) + offset),
-            y: Math.max(18, Math.round((vh - height) / 2) + offset),
-            width,
-            height,
-            minimized: false,
-            maximized: false,
-            zIndex: z,
-          },
-        ];
+      upsertWindow({
+        id,
+        kind: 'web-app',
+        title: opts.title,
+        appId: opts.appId || 'web-app',
+        appIconName: opts.iconName || opts.appId || 'chrome',
+        webAppUrl: opts.url,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
       });
       setFocusedWindowId(id);
     },
-    []
+    [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, upsertWindow]
   );
 
   const launchLinuxApp = useCallback(
@@ -824,7 +1031,8 @@ export default function App() {
       forceNew?: boolean;
     }) => {
       remoteAudio.ensureContext();
-      const vw = window.innerWidth;
+      const curVp = vpRef.current;
+      const vw = curVp.width;
       const activeDockCfg = { ...DEFAULT_DOCK_PREFERENCES, ...(meta.preferences.dock || {}) };
       const dockEdge = activeDockCfg.position || 'bottom';
       const isDockVert = dockEdge === 'left' || dockEdge === 'right';
@@ -841,10 +1049,10 @@ export default function App() {
         Math.round((isDockVert ? 58 : 54) * dockScale) + (activeDockCfg.style === 'full' ? 8 : 20)
       );
       const availW = isDockVert ? vw - dockRes - 12 : vw - 24;
-      const availH = isDockVert ? window.innerHeight - 24 : window.innerHeight - dockRes - 12;
+      const availH = isDockVert ? curVp.height - 24 : curVp.height - dockRes - 12;
       const vh = availH;
-      const viewportWidth = Math.max(960, Math.round(availW));
-      const viewportHeight = Math.max(580, Math.round(availH - 42));
+      const viewportWidth = Math.max(720, Math.round(availW));
+      const viewportHeight = Math.max(440, Math.round(availH - 42));
       const isBrowserApp =
         params.appId === 'chrome' ||
         params.appId === 'firefox' ||
@@ -898,6 +1106,9 @@ export default function App() {
             (w) => w.kind === 'terminal' && w.appId === params.appId
           );
           if (existingTui) {
+            if ((existingTui.displayId || 1) !== displayIdRef.current) {
+              handleMoveWindowToDisplay(existingTui.id, displayIdRef.current);
+            }
             focusWindow(existingTui.id);
             return;
           }
@@ -910,28 +1121,24 @@ export default function App() {
         const tuiW = Math.min(940, vw - 36);
         const tuiH = Math.min(620, vh - 36);
         const cmdToRun = (params.command || foundApp?.command || 'codex').trim();
-        setWindows((prev) => {
-          const offset = (prev.length % 4) * 22;
-          return [
-            ...prev,
-            {
-              id: winId,
-              kind: 'terminal',
-              title: params.appName || foundApp?.name || cmdToRun,
-              appId: params.appId || foundApp?.id || 'codex',
-              appIconName: resolvedIconName || params.appId || 'codex',
-              terminalSessionId: termSid,
-              terminalCwd: '/Projects',
-              terminalInitialCommand: `clear && ${cmdToRun}`,
-              x: Math.max(18, Math.round((vw - tuiW) / 2) + offset - 16),
-              y: Math.max(18, Math.round((vh - tuiH) / 2) + offset - 16),
-              width: tuiW,
-              height: tuiH,
-              minimized: false,
-              maximized: false,
-              zIndex: z,
-            },
-          ];
+        const offset = (windowsRef.current.length % 4) * 22;
+        upsertWindow({
+          id: winId,
+          kind: 'terminal',
+          title: params.appName || foundApp?.name || cmdToRun,
+          appId: params.appId || foundApp?.id || 'codex',
+          appIconName: resolvedIconName || params.appId || 'codex',
+          terminalSessionId: termSid,
+          terminalCwd: '/Projects',
+          terminalInitialCommand: `clear && ${cmdToRun}`,
+          x: Math.max(18, Math.round((vw - tuiW) / 2) + offset - 16),
+          y: Math.max(18, Math.round((vh - tuiH) / 2) + offset - 16),
+          width: tuiW,
+          height: tuiH,
+          minimized: false,
+          maximized: false,
+          zIndex: z,
+          displayId: displayIdRef.current,
         });
         setFocusedWindowId(winId);
         return;
@@ -963,28 +1170,24 @@ export default function App() {
 
         const z = ++nextZRef.current;
         const id = `win-linux-${res.sessionId}-main`;
-        setWindows((prev) => {
-          const offset = (prev.length % 4) * 20;
-          return [
-            ...prev,
-            {
-              id,
-              kind: 'linux-app',
-              title: res.title || res.appName,
-              appSessionId: res.sessionId,
-              appViewId: 'main',
-              appId: res.appId,
-              appIconName: resolvedIconName || res.appId,
-              launching: true,
-              x: Math.max(18, Math.round((vw - width) / 2) + offset - 16),
-              y: Math.max(18, Math.round((vh - height) / 2) + offset - 16),
-              width,
-              height,
-              minimized: false,
-              maximized: false,
-              zIndex: z,
-            },
-          ];
+        const offset = (windowsRef.current.length % 4) * 20;
+        upsertWindow({
+          id,
+          kind: 'linux-app',
+          title: res.title || res.appName,
+          appSessionId: res.sessionId,
+          appViewId: 'main',
+          appId: res.appId,
+          appIconName: resolvedIconName || res.appId,
+          launching: true,
+          x: Math.max(18, Math.round((vw - width) / 2) + offset - 16),
+          y: Math.max(18, Math.round((vh - height) / 2) + offset - 16),
+          width,
+          height,
+          minimized: false,
+          maximized: false,
+          zIndex: z,
+          displayId: displayIdRef.current,
         });
         setFocusedWindowId(id);
 
@@ -998,44 +1201,59 @@ export default function App() {
         pushToast('Uygulama Başlatılamadı', (e as Error).message, 'error');
       }
     },
-    [pushToast, openVSCodeWindow, openWebAppWindow, linuxApps, focusWindow, meta.preferences.dock]
+    [
+      pushToast,
+      openVSCodeWindow,
+      openWebAppWindow,
+      linuxApps,
+      focusWindow,
+      handleMoveWindowToDisplay,
+      upsertWindow,
+      meta.preferences.dock,
+    ]
   );
 
-  const openPreviewWindow = useCallback((node: VFSNode) => {
-    const z = ++nextZRef.current;
-    const id = `win-preview-${node.path}`;
-    setWindows((prev) => {
-      const existing = prev.find((w) => w.id === id);
+  const openPreviewWindow = useCallback(
+    (node: VFSNode) => {
+      const z = ++nextZRef.current;
+      const id = `win-preview-${node.path}`;
+      const existing = windowsRef.current.find((w) => w.id === id);
       if (existing) {
-        return prev.map((w) => (w.id === id ? { ...w, minimized: false, zIndex: z } : w));
+        if ((existing.displayId || 1) !== displayIdRef.current) {
+          handleMoveWindowToDisplay(existing.id, displayIdRef.current);
+        }
+        focusWindow(id);
+        return;
       }
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - 76;
-      const width = Math.min(920, vw - 36);
-      const height = Math.min(640, vh - 32);
-      const offset = (prev.filter((w) => w.kind === 'preview').length % 5) * 22;
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'preview',
-          title: `${node.name} — Önizleme`,
-          previewNodePath: node.path,
-          x: Math.max(18, Math.round((vw - width) / 2) + offset - 18),
-          y: Math.max(18, Math.round((vh - height) / 2) + offset - 14),
-          width,
-          height,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
-    });
-    setFocusedWindowId(id);
-  }, []);
+      const offset = (windowsRef.current.filter((w) => w.kind === 'preview').length % 5) * 22;
+      const rect = getCenteredWindowRect(920, 640, offset - 16);
+      upsertWindow({
+        id,
+        kind: 'preview',
+        title: `${node.name} — Önizleme`,
+        previewNodePath: node.path,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
+      });
+      setFocusedWindowId(id);
+    },
+    [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, upsertWindow]
+  );
 
   const closeWindowById = useCallback(
     (id: string) => {
+      if (displayIdRef.current === 2) {
+        setWindows((prev) => prev.filter((w) => w.id !== id));
+        setFocusedWindowId((prev) => (prev === id ? null : prev));
+        displayChannelRef.current?.post({ kind: 'window_cmd', action: 'close', winId: id });
+        return;
+      }
       const target = windowsRef.current.find((w) => w.id === id);
       if (target?.kind === 'linux-app' && target.appSessionId) {
         appsApi.close(target.appSessionId, target.appViewId || 'main').catch(() => {});
@@ -1171,33 +1389,37 @@ export default function App() {
     ]
   );
 
-  const openPropertiesWindow = useCallback((node: VFSNode) => {
-    const z = ++nextZRef.current;
-    const id = `win-prop-${node.path}`;
-    setWindows((prev) => {
-      const existing = prev.find((w) => w.id === id);
+  const openPropertiesWindow = useCallback(
+    (node: VFSNode) => {
+      const z = ++nextZRef.current;
+      const id = `win-prop-${node.path}`;
+      const existing = windowsRef.current.find((w) => w.id === id);
       if (existing) {
-        return prev.map((w) => (w.id === id ? { ...w, minimized: false, zIndex: z } : w));
+        if ((existing.displayId || 1) !== displayIdRef.current) {
+          handleMoveWindowToDisplay(existing.id, displayIdRef.current);
+        }
+        focusWindow(id);
+        return;
       }
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'properties',
-          title: `${translateFolderDisplayName(node.path, node.name)} — Bilgi`,
-          targetNodePath: node.path,
-          x: Math.max(24, Math.round(window.innerWidth / 2 - 200)),
-          y: Math.max(24, Math.round((window.innerHeight - 76) / 2 - 210)),
-          width: 400,
-          height: 420,
-          minimized: false,
-          maximized: false,
-          zIndex: z,
-        },
-      ];
-    });
-    setFocusedWindowId(id);
-  }, []);
+      const rect = getCenteredWindowRect(400, 420, 0);
+      upsertWindow({
+        id,
+        kind: 'properties',
+        title: `${translateFolderDisplayName(node.path, node.name)} — Bilgi`,
+        targetNodePath: node.path,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        minimized: false,
+        maximized: false,
+        zIndex: z,
+        displayId: displayIdRef.current,
+      });
+      setFocusedWindowId(id);
+    },
+    [focusWindow, getCenteredWindowRect, handleMoveWindowToDisplay, upsertWindow]
+  );
 
   // Scoped WebSocket per isolated Virtual Desktop (supports binary Video + Audio PCM!)
   useEffect(() => {
@@ -1281,6 +1503,18 @@ export default function App() {
                 );
               }
               break;
+            case 'desktops_updated':
+              if (Array.isArray(msg.desktops)) {
+                setDesktops(msg.desktops);
+                const curMatch = (msg.desktops as VirtualDesktopInfo[]).find(
+                  (d) => d.id === desktopId
+                );
+                if (curMatch) setCurrentDesktop(curMatch);
+              }
+              break;
+            case 'display_sync':
+              displayChannelRef.current?.handleWsPayload(msg.payload);
+              break;
             case 'download_complete':
               pushToast(
                 'İndirme Tamamlandı',
@@ -1299,8 +1533,9 @@ export default function App() {
               if (existing) {
                 focusWindow(existing.id);
               } else {
-                const vw = window.innerWidth;
-                const vh = window.innerHeight - 76;
+                const curVp = vpRef.current;
+                const vw = curVp.width;
+                const vh = Math.max(320, curVp.height - 76);
                 const width = Math.min(Number(msg.width) || 1160, vw - 36);
                 const height = Math.min(Number(msg.height) || 730, vh - 32);
                 const z = ++nextZRef.current;
@@ -1327,6 +1562,7 @@ export default function App() {
                       minimized: false,
                       maximized: false,
                       zIndex: z,
+                      displayId: 1,
                     },
                   ];
                 });
@@ -1403,6 +1639,199 @@ export default function App() {
     };
   }, [desktopId, isAuthorized, wsReconnectNonce, pushToast, openFolderWindow, focusWindow, openChromiumWindow]);
 
+  // Multi-Monitor Display Detection & Cross-Window Synchronization
+  useEffect(() => {
+    if (!isAuthorized) return;
+    detectPhysicalDisplays(false)
+      .then(setScreenDetection)
+      .catch(() => {});
+
+    const handleSyncMsg = (msg: MultiDisplaySyncMessage) => {
+      if (displayIdRef.current === 2) {
+        if (msg.kind === 'windows_sync') {
+          setWindows(msg.windows);
+          setFocusedWindowId(msg.focusedWindowId);
+        }
+        return;
+      }
+
+      // Primary Display (displayId === 1) authoritative state handler
+      if (msg.kind === 'hello' && msg.displayId === 2) {
+        setSecondaryConnected(true);
+        secondaryLastSeenRef.current = Date.now();
+        displayChannelRef.current?.post({
+          kind: 'windows_sync',
+          windows: windowsRef.current,
+          focusedWindowId: focusedWindowIdRef.current,
+        });
+      } else if (msg.kind === 'request_sync' && msg.displayId === 2) {
+        setSecondaryConnected(true);
+        secondaryLastSeenRef.current = Date.now();
+        displayChannelRef.current?.post({
+          kind: 'windows_sync',
+          windows: windowsRef.current,
+          focusedWindowId: focusedWindowIdRef.current,
+        });
+      } else if (msg.kind === 'bye' && msg.displayId === 2) {
+        setSecondaryConnected(false);
+        secondaryPopupRef.current = null;
+        setWindows((prev) =>
+          prev.map((w) =>
+            (w.displayId || 1) === 2 ? { ...w, displayId: 1, x: 40, y: 34, maximized: false, snap: null } : w
+          )
+        );
+      } else if (msg.kind === 'window_upsert') {
+        setSecondaryConnected(true);
+        secondaryLastSeenRef.current = Date.now();
+        setWindows((prev) =>
+          prev.some((w) => w.id === msg.win.id)
+            ? prev.map((w) => (w.id === msg.win.id ? msg.win : w))
+            : [...prev, msg.win]
+        );
+        setFocusedWindowId(msg.win.id);
+      } else if (msg.kind === 'window_cmd') {
+        setSecondaryConnected(true);
+        secondaryLastSeenRef.current = Date.now();
+        switch (msg.action) {
+          case 'focus':
+            focusWindow(msg.winId);
+            break;
+          case 'close':
+            closeWindowById(msg.winId);
+            break;
+          case 'minimize':
+            setWindows((prev) =>
+              prev.map((w) => (w.id === msg.winId ? { ...w, minimized: true } : w))
+            );
+            setFocusedWindowId((prev) => (prev === msg.winId ? null : prev));
+            break;
+          case 'toggleMaximize':
+            setWindows((prev) =>
+              prev.map((w) =>
+                w.id === msg.winId ? { ...w, maximized: !w.maximized, snap: null } : w
+              )
+            );
+            break;
+          case 'updateBounds':
+            if (msg.bounds) {
+              setWindows((prev) =>
+                prev.map((w) => (w.id === msg.winId ? { ...w, ...msg.bounds } : w))
+              );
+            }
+            break;
+          case 'moveDisplay':
+            setWindows((prev) =>
+              prev.map((w) =>
+                w.id === msg.winId
+                  ? {
+                      ...w,
+                      displayId: msg.targetDisplayId === 2 ? 2 : 1,
+                      maximized: false,
+                      snap: null,
+                      minimized: false,
+                      x: 42,
+                      y: 36,
+                    }
+                  : w
+              )
+            );
+            break;
+        }
+      }
+    };
+
+    const channel = createMultiDisplayChannel(desktopId, sendWs, handleSyncMsg);
+    displayChannelRef.current = channel;
+
+    let heartbeatId: ReturnType<typeof setInterval> | null = null;
+    if (displayId === 2) {
+      const sendHello = () => {
+        const curVp = vpRef.current;
+        channel.post({
+          kind: 'hello',
+          displayId: 2,
+          width: curVp.width,
+          height: curVp.height,
+          realWidth: curVp.realWidth,
+          realHeight: curVp.realHeight,
+        });
+      };
+      sendHello();
+      channel.post({ kind: 'request_sync', displayId: 2 });
+      heartbeatId = setInterval(sendHello, 1500);
+      const onUnload = () => channel.post({ kind: 'bye', displayId: 2 });
+      window.addEventListener('pagehide', onUnload);
+      window.addEventListener('beforeunload', onUnload);
+      return () => {
+        window.removeEventListener('pagehide', onUnload);
+        window.removeEventListener('beforeunload', onUnload);
+        if (heartbeatId) clearInterval(heartbeatId);
+        channel.post({ kind: 'bye', displayId: 2 });
+        channel.close();
+        displayChannelRef.current = null;
+      };
+    }
+
+    // Primary Display watchdog: reclaim windows if Secondary Display closes
+    heartbeatId = setInterval(() => {
+      const popupClosed = secondaryPopupRef.current && secondaryPopupRef.current.closed;
+      const timedOut =
+        secondaryLastSeenRef.current > 0 && Date.now() - secondaryLastSeenRef.current > 3600;
+      if (popupClosed || timedOut) {
+        secondaryPopupRef.current = null;
+        secondaryLastSeenRef.current = 0;
+        setSecondaryConnected((was) => {
+          if (!was) return false;
+          setWindows((prev) =>
+            prev.map((w) =>
+              (w.displayId || 1) === 2
+                ? { ...w, displayId: 1, x: 40, y: 34, maximized: false, snap: null }
+                : w
+            )
+          );
+          return false;
+        });
+      }
+    }, 900);
+
+    return () => {
+      if (heartbeatId) clearInterval(heartbeatId);
+      channel.close();
+      displayChannelRef.current = null;
+    };
+  }, [desktopId, displayId, isAuthorized, sendWs, focusWindow, closeWindowById]);
+
+  useEffect(() => {
+    if (displayId !== 1 || !secondaryConnected) return;
+    displayChannelRef.current?.post({
+      kind: 'windows_sync',
+      windows,
+      focusedWindowId,
+    });
+  }, [displayId, secondaryConnected, windows, focusedWindowId]);
+
+  // Clamp open window bounds cleanly whenever logical viewport shrinks (e.g. 1080p -> 720p)
+  useEffect(() => {
+    setWindows((prev) => {
+      let changed = false;
+      const next = prev.map((w) => {
+        if ((w.displayId || 1) !== displayId || w.maximized) return w;
+        const maxW = Math.max(300, vp.width - 28);
+        const maxH = Math.max(220, vp.height - 96);
+        const width = Math.min(w.width, maxW);
+        const height = Math.min(w.height, maxH);
+        const x = Math.max(12, Math.min(vp.width - width - 12, w.x));
+        const y = Math.max(12, Math.min(vp.height - height - 84, w.y));
+        if (width !== w.width || height !== w.height || x !== w.x || y !== w.y) {
+          changed = true;
+          return { ...w, x, y, width, height };
+        }
+        return w;
+      });
+      return changed ? next : prev;
+    });
+  }, [vp.width, vp.height, displayId]);
+
   const handleSwitchDesktop = useCallback((nextId: string) => {
     setWindows([]);
     setFocusedWindowId(null);
@@ -1424,6 +1853,19 @@ export default function App() {
       setDesktops(res.desktops);
       handleSwitchDesktop(res.desktop.id);
       pushToast('Yeni Masaüstü Hazır', `${res.desktop.name} oluşturuldu.`, 'success');
+    } catch (e) {
+      pushToast('Hata', (e as Error).message, 'error');
+    }
+  };
+
+  const handleRenameDesktop = async (id: string, name: string) => {
+    try {
+      const res = await vfsApi.renameDesktop(id, name);
+      setDesktops(res.desktops);
+      if (id === desktopId) {
+        setCurrentDesktop(res.desktop);
+      }
+      pushToast('Çalışma Alanı Yeniden Adlandırıldı', res.desktop.name, 'success');
     } catch (e) {
       pushToast('Hata', (e as Error).message, 'error');
     }
@@ -1729,6 +2171,7 @@ export default function App() {
     terminal?: Partial<DesktopMeta['preferences']['terminal']>;
     ui?: Partial<DesktopMeta['preferences']['ui']>;
     dock?: Partial<DockPreferences>;
+    display?: Partial<DisplayPreferences>;
     media?: Partial<MediaPreferences>;
     screensaver?: Partial<ScreensaverPreferences>;
     lockScreen?: Partial<LockScreenPreferences>;
@@ -1742,6 +2185,7 @@ export default function App() {
         terminal,
         ui,
         dock,
+        display,
         media,
         screensaver,
         lockScreen,
@@ -1768,6 +2212,9 @@ export default function App() {
           dock: dock
             ? { ...DEFAULT_DOCK_PREFERENCES, ...(prev.preferences.dock || {}), ...dock }
             : prev.preferences.dock || { ...DEFAULT_DOCK_PREFERENCES },
+          display: display
+            ? { ...DEFAULT_DISPLAY_PREFERENCES, ...(prev.preferences.display || {}), ...display }
+            : prev.preferences.display || { ...DEFAULT_DISPLAY_PREFERENCES },
           media: media
             ? { ...DEFAULT_MEDIA_PREFERENCES, ...(prev.preferences.media || {}), ...media }
             : prev.preferences.media || { ...DEFAULT_MEDIA_PREFERENCES },
@@ -1793,6 +2240,7 @@ export default function App() {
       terminal: partial.terminal || prevQ.terminal ? { ...(prevQ.terminal || {}), ...(partial.terminal || {}) } : undefined,
       ui: partial.ui || prevQ.ui ? { ...(prevQ.ui || {}), ...(partial.ui || {}) } : undefined,
       dock: partial.dock || prevQ.dock ? { ...(prevQ.dock || {}), ...(partial.dock || {}) } : undefined,
+      display: partial.display || prevQ.display ? { ...(prevQ.display || {}), ...(partial.display || {}) } : undefined,
       media: partial.media || prevQ.media ? { ...(prevQ.media || {}), ...(partial.media || {}) } : undefined,
       screensaver:
         partial.screensaver || prevQ.screensaver
@@ -1978,16 +2426,16 @@ export default function App() {
     }
   }, [screensaverIsPreview, meta.preferences.screensaver, authStatus.enabled, activateLockScreen]);
 
-  // Prevent accidental browser tab close (Cmd+W / Close button in non-fullscreen browsers)
+  // Prevent accidental browser tab close on Primary display only (Secondary display closes cleanly)
   useEffect(() => {
-    if (!isAuthorized) return;
+    if (!isAuthorized || displayId === 2) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isAuthorized]);
+  }, [isAuthorized, displayId]);
 
   // Lock KeyW & KeyL in Chromium Fullscreen so Cmd/Ctrl+W closes desktop tabs & Cmd+L locks TamgaOS
   useEffect(() => {
@@ -2170,294 +2618,323 @@ export default function App() {
     return <div className="w-screen h-screen bg-[var(--os-bg)]" />;
   }
 
+  const visibleWindows = windows.filter((w) => (w.displayId || 1) === displayId);
+  const displayPrefs: DisplayPreferences = {
+    ...DEFAULT_DISPLAY_PREFERENCES,
+    ...(meta.preferences.display || {}),
+  };
+  const activeResKey =
+    displayId === 2 ? displayPrefs.secondaryResolution : displayPrefs.resolution;
+  const activeResOption = RESOLUTION_PRESETS.find((r) => r.id === activeResKey);
+  const activeResShort =
+    activeResKey === 'auto'
+      ? 'Oto'
+      : activeResOption?.label.replace(/\s+/g, '') || activeResKey;
+  const multiDisplayAvailable =
+    secondaryConnected || (screenDetection?.screens.length ?? 1) > 1 || displayId === 2;
+
   return (
-    <div className="relative w-screen h-screen overflow-hidden select-none bg-[var(--os-bg)] text-[var(--os-text)]">
-      {/* Motionless High-Craft Studio Wallpaper Layer */}
-      <WallpaperLayer
-        wallpaperId={meta.preferences.wallpaper}
-        theme={meta.preferences.theme || 'dark'}
-        customWallpaper={meta.preferences.customWallpaper}
-        animated={false}
-      />
-
-      <input
-        ref={globalUploadRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files?.length) {
-            handleUploadFiles(uploadTargetDir, e.target.files);
-            e.target.value = '';
-          }
+    <div className="relative w-screen h-screen overflow-hidden select-none bg-black text-[var(--os-text)]">
+      <div
+        data-testid="display-viewport-stage"
+        data-display-id={displayId}
+        data-logical-width={vp.width}
+        data-logical-height={vp.height}
+        data-physical-width={vp.realWidth}
+        data-physical-height={vp.realHeight}
+        data-scale={vp.scale.toFixed(4)}
+        style={{
+          position: 'absolute',
+          left: vp.offsetX,
+          top: vp.offsetY,
+          width: vp.width,
+          height: vp.height,
+          transform: vp.isScaled ? `scale(${vp.scale})` : undefined,
+          transformOrigin: 'top left',
         }}
-      />
+        className="overflow-hidden select-none bg-[var(--os-bg)] text-[var(--os-text)]"
+      >
+        <DisplayProvider metrics={vp}>
+          {/* Motionless High-Craft Studio Wallpaper Layer */}
+          <WallpaperLayer
+            wallpaperId={meta.preferences.wallpaper}
+            theme={meta.preferences.theme || 'dark'}
+            customWallpaper={meta.preferences.customWallpaper}
+            animated={false}
+          />
 
-      <input
-        ref={wallpaperUploadRef}
-        type="file"
-        accept="image/*"
-        data-testid="wallpaper-file-input"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) {
-            handleUploadWallpaper(file);
-            e.target.value = '';
-          }
-        }}
-      />
-
-      {/* DESKTOP CANVAS */}
-      <DesktopCanvas
-        desktopNodes={desktopNodes}
-        trashCount={trashCount}
-        meta={meta}
-        clipboard={clipboard}
-        selectedPaths={selectedDesktopPaths}
-        onSelectPaths={setSelectedDesktopPaths}
-        renamingPath={renamingPath}
-        onSetRenamingPath={setRenamingPath}
-        onRenameCommit={handleRenameCommit}
-        onOpenNode={handleOpenNode}
-        primaryBrowserLabel="Google Chrome"
-        useFirefoxIcon={false}
-        onOpenChromium={openPrimaryBrowser}
-        onOpenTerminal={() => openTerminalWindow('/Desktop')}
-        onOpenAppStore={openAppStoreWindow}
-        onOpenFolderWindow={openFolderWindow}
-        onMoveNodesToFolder={handleMoveNodes}
-        onTrashNodes={handleTrashPaths}
-        onSaveIconPosition={async (p, pos) => {
-          const res = await vfsApi.updateMeta({
-            positions: { [p]: pos },
-            preferences: { autoArrange: false },
-          });
-          setMeta(res.meta);
-        }}
-        onUploadHostFiles={(files) => handleUploadFiles('/Desktop', files)}
-        onContextMenu={(x, y, target) => setCtxMenu({ x, y, target })}
-        onExternalDropHover={setExternalDropTarget}
-        onDropFilesOnLinuxApp={handleDropFilesOnLinuxApp}
-      />
-
-      {/* OPEN WINDOWS */}
-      {windows.map((win) => {
-        const isWinDropHighlighted =
-          (win.kind === 'browser' && externalDropTarget === 'browser') ||
-          (win.kind === 'folder' &&
-            Boolean(win.folderPath) &&
-            externalDropTarget === `folder:${win.folderPath}`) ||
-          (win.kind === 'linux-app' &&
-            Boolean(win.appSessionId) &&
-            externalDropTarget === `linux-app:${win.appSessionId}`);
-
-        const activeDock = { ...DEFAULT_DOCK_PREFERENCES, ...(meta.preferences.dock || {}) };
-        const dockPos = activeDock.position || 'bottom';
-        const isDockVert = dockPos === 'left' || dockPos === 'right';
-        const dockScaleVal = Math.max(
-          0.85,
-          Math.min(
-            1.85,
-            activeDock.barScale ??
-              (activeDock.size === 'sm' ? 1.0 : activeDock.size === 'lg' ? 1.65 : 1.4)
-          )
-        );
-        const dockReserve =
-          Math.max(
-            68,
-            Math.round((isDockVert ? 58 : 54) * dockScaleVal) +
-              (activeDock.style === 'full' ? 8 : 20)
-          );
-
-        return (
-          <WindowFrame
-            key={win.id}
-            win={win}
-            isFocused={focusedWindowId === win.id}
-            isDropHighlighted={isWinDropHighlighted}
-            hiddenUntilReady={Boolean(win.launching)}
-            dockPosition={dockPos}
-            dockReserve={dockReserve}
-            onFocus={focusWindow}
-            onClose={closeWindowById}
-            onMinimize={(id) =>
-              setWindows((prev) => prev.map((w) => (w.id === id ? { ...w, minimized: true } : w)))
-            }
-            onToggleMaximize={(id) =>
-              setWindows((prev) =>
-                prev.map((w) =>
-                  w.id === id ? { ...w, maximized: !w.maximized, snap: null } : w
-                )
-              )
-            }
-            onUpdateBounds={(id, bounds) =>
-              setWindows((prev) => prev.map((w) => (w.id === id ? { ...w, ...bounds } : w)))
-            }
-            minWidth={win.kind === 'properties' ? 280 : win.kind === 'linux-app' ? 240 : 420}
-            minHeight={win.kind === 'properties' ? 220 : win.kind === 'linux-app' ? 180 : 300}
-            overlayTitlebar={win.kind === 'vscode'}
-            headerContent={
-              win.kind === 'browser' ? (
-                <Suspense fallback={null}>
-                  <ChromiumTabStrip
-                    tabs={tabs}
-                    activeTabId={activeTabId}
-                    defaultUrl={
-                      meta.preferences.browser?.defaultUrl || DEFAULT_BROWSER_PREFERENCES.defaultUrl
-                    }
-                    sendWs={sendWs}
-                  />
-                </Suspense>
-              ) : undefined
-            }
-          >
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center text-xs text-[var(--os-text-muted)]">
-                  Yükleniyor...
-                </div>
+          <input
+            ref={globalUploadRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                handleUploadFiles(uploadTargetDir, e.target.files);
+                e.target.value = '';
               }
-            >
-              {win.kind === 'browser' && (
-                <ChromiumWindowBody
-                  tabs={tabs}
-                  activeTabId={activeTabId}
-                  subscribeVideoFrame={subscribeVideoFrame}
-                  desktopNodes={desktopNodes}
-                  allNodes={allNodes}
-                  volume={volume}
-                  muted={muted}
-                  defaultUrl={
-                    meta.preferences.browser?.defaultUrl || DEFAULT_BROWSER_PREFERENCES.defaultUrl
-                  }
-                  maxDpr={meta.preferences.stream?.maxDpr ?? 2}
-                  smoothBuffer={Boolean(meta.preferences.stream?.smoothBuffer)}
-                  pingMs={pingMs}
-                  sendWs={sendWs}
-                  onOpenFolder={openFolderWindow}
-                  onVfsSaved={refreshVfs}
-                  onNotify={pushToast}
-                  browserCursor={browserCursor}
-                />
-              )}
+            }}
+          />
 
-              {win.kind === 'preview' && win.previewNodePath && (
-                <PreviewWindow
-                  initialPath={win.previewNodePath}
-                  allNodes={allNodes}
-                  onTitleChange={(nextTitle, nextPath) =>
-                    setWindows((prev) =>
-                      prev.map((w) =>
-                        w.id === win.id
-                          ? { ...w, title: nextTitle, previewNodePath: nextPath }
-                          : w
-                      )
-                    )
-                  }
-                  onVfsSaved={refreshVfs}
-                  onSetWallpaper={handleSetWallpaperFromNode}
-                  onOpenContextMenu={(x, y, node) =>
-                    setCtxMenu({
-                      x,
-                      y,
-                      target: { kind: 'nodes', dirPath: node.parentPath, nodes: [node] },
-                    })
-                  }
-                  onNotify={pushToast}
-                />
-              )}
+          <input
+            ref={wallpaperUploadRef}
+            type="file"
+            accept="image/*"
+            data-testid="wallpaper-file-input"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                handleUploadWallpaper(file);
+                e.target.value = '';
+              }
+            }}
+          />
 
-              {win.kind === 'terminal' && win.terminalSessionId && (
-                <TerminalWindow
-                  sessionId={win.terminalSessionId}
-                  cwdPath={win.terminalCwd}
-                  initialCommand={win.terminalInitialCommand}
-                  fontSize={meta.preferences.terminal?.fontSize ?? 13}
-                  cursorBlink={meta.preferences.terminal?.cursorBlink ?? true}
-                  theme={meta.preferences.theme || 'dark'}
-                  onClipboardSync={syncClipboardAcrossDesktop}
-                  onExit={() => {
-                    setWindows((prev) => prev.filter((w) => w.id !== win.id));
-                  }}
-                />
-              )}
+          {/* DESKTOP CANVAS */}
+          <DesktopCanvas
+            desktopNodes={desktopNodes}
+            trashCount={trashCount}
+            meta={meta}
+            clipboard={clipboard}
+            selectedPaths={selectedDesktopPaths}
+            onSelectPaths={setSelectedDesktopPaths}
+            renamingPath={renamingPath}
+            onSetRenamingPath={setRenamingPath}
+            onRenameCommit={handleRenameCommit}
+            onOpenNode={handleOpenNode}
+            primaryBrowserLabel="Google Chrome"
+            useFirefoxIcon={false}
+            onOpenChromium={openPrimaryBrowser}
+            onOpenTerminal={() => openTerminalWindow('/Desktop')}
+            onOpenAppStore={openAppStoreWindow}
+            onOpenFolderWindow={openFolderWindow}
+            onMoveNodesToFolder={handleMoveNodes}
+            onTrashNodes={handleTrashPaths}
+            onSaveIconPosition={async (p, pos) => {
+              const res = await vfsApi.updateMeta({
+                positions: { [p]: pos },
+                preferences: { autoArrange: false },
+              });
+              setMeta(res.meta);
+            }}
+            onUploadHostFiles={(files) => handleUploadFiles('/Desktop', files)}
+            onContextMenu={(x, y, target) => setCtxMenu({ x, y, target })}
+            onExternalDropHover={setExternalDropTarget}
+            onDropFilesOnLinuxApp={handleDropFilesOnLinuxApp}
+          />
 
-              {win.kind === 'vscode' && (
-                <VSCodeWindow
-                  folderPath={win.folderPath}
-                  directUrl={win.vscodeUrl}
-                  theme={meta.preferences.theme || 'dark'}
-                  onClipboardSync={syncClipboardAcrossDesktop}
-                  onOpenNewWindow={(req) =>
-                    openVSCodeWindow({
-                      folderPath: req.folderPath || win.folderPath,
-                      url: req.url,
-                      width: req.width,
-                      height: req.height,
-                      forceNew: true,
-                    })
-                  }
-                />
-              )}
+          {/* OPEN WINDOWS (Filtered to active displayId) */}
+          {visibleWindows.map((win) => {
+            const isWinDropHighlighted =
+              (win.kind === 'browser' && externalDropTarget === 'browser') ||
+              (win.kind === 'folder' &&
+                Boolean(win.folderPath) &&
+                externalDropTarget === `folder:${win.folderPath}`) ||
+              (win.kind === 'linux-app' &&
+                Boolean(win.appSessionId) &&
+                externalDropTarget === `linux-app:${win.appSessionId}`);
 
-              {win.kind === 'web-app' && (
-                <WebAppWindow
-                  url={win.webAppUrl || 'https://www.google.com'}
-                  appName={win.title}
-                  onTitleChange={(nextTitle) =>
-                    setWindows((prev) =>
-                      prev.map((w) => (w.id === win.id ? { ...w, title: nextTitle } : w))
-                    )
-                  }
-                  onOpenInChrome={(targetUrl) => openPrimaryBrowser(targetUrl)}
-                  onNotify={pushToast}
-                />
-              )}
+            const activeDock = { ...DEFAULT_DOCK_PREFERENCES, ...(meta.preferences.dock || {}) };
+            const dockPos = activeDock.position || 'bottom';
+            const isDockVert = dockPos === 'left' || dockPos === 'right';
+            const dockScaleVal = Math.max(
+              0.85,
+              Math.min(
+                1.85,
+                activeDock.barScale ??
+                  (activeDock.size === 'sm' ? 1.0 : activeDock.size === 'lg' ? 1.65 : 1.4)
+              )
+            );
+            const dockReserve =
+              Math.max(
+                68,
+                Math.round((isDockVert ? 58 : 54) * dockScaleVal) +
+                  (activeDock.style === 'full' ? 8 : 20)
+              );
 
-              {win.kind === 'linux-app' && win.appSessionId && (
-                <LinuxAppWindow
-                  sessionId={win.appSessionId}
-                  viewId={win.appViewId || 'main'}
-                  appName={win.title}
-                  isFocused={focusedWindowId === win.id}
-                  externalDropHighlighted={externalDropTarget === `linux-app:${win.appSessionId}`}
-                  scrollSensitivity={meta.preferences.stream?.scrollSensitivity ?? 1.0}
-                  smoothBuffer={Boolean(meta.preferences.stream?.smoothBuffer)}
-                  pingMs={pingMs}
-                  onVfsChanged={refreshVfs}
-                  onClipboardSync={syncClipboardAcrossDesktop}
-                  onLockScreen={activateLockScreen}
-                  onNotify={pushToast}
-                  onReady={() => {
-                    setWindows((prev) =>
-                      prev.map((w) => (w.id === win.id && w.launching ? { ...w, launching: false } : w))
-                    );
-                    focusWindow(win.id);
-                  }}
-                  onTitleChange={(nextTitle) =>
-                    setWindows((prev) =>
-                      prev.map((w) => (w.id === win.id ? { ...w, title: nextTitle } : w))
-                    )
+            return (
+              <WindowFrame
+                key={win.id}
+                win={win}
+                isFocused={focusedWindowId === win.id}
+                isDropHighlighted={isWinDropHighlighted}
+                hiddenUntilReady={Boolean(win.launching)}
+                dockPosition={dockPos}
+                dockReserve={dockReserve}
+                hasSecondaryDisplay={multiDisplayAvailable}
+                onMoveDisplay={(id, target) =>
+                  handleMoveWindowToDisplay(id, target === 2 ? 2 : 1)
+                }
+                onFocus={focusWindow}
+                onClose={closeWindowById}
+                onMinimize={minimizeWindowById}
+                onToggleMaximize={toggleMaximizeWindowById}
+                onUpdateBounds={updateWindowBoundsById}
+                minWidth={win.kind === 'properties' ? 280 : win.kind === 'linux-app' ? 240 : 420}
+                minHeight={win.kind === 'properties' ? 220 : win.kind === 'linux-app' ? 180 : 300}
+                overlayTitlebar={win.kind === 'vscode'}
+                headerContent={
+                  win.kind === 'browser' ? (
+                    <Suspense fallback={null}>
+                      <ChromiumTabStrip
+                        tabs={tabs}
+                        activeTabId={activeTabId}
+                        defaultUrl={
+                          meta.preferences.browser?.defaultUrl || DEFAULT_BROWSER_PREFERENCES.defaultUrl
+                        }
+                        sendWs={sendWs}
+                      />
+                    </Suspense>
+                  ) : undefined
+                }
+              >
+                <Suspense
+                  fallback={
+                    <div className="flex-1 flex items-center justify-center text-xs text-[var(--os-text-muted)]">
+                      Yükleniyor...
+                    </div>
                   }
-                  onWindowOpened={(extra) => {
-                    const vw = window.innerWidth;
-                    const vh = window.innerHeight;
-                    const pTop = dockPos === 'top' ? dockReserve : 12;
-                    const pBottom = dockPos === 'bottom' ? dockReserve : 12;
-                    const pLeft = dockPos === 'left' ? dockReserve : 12;
-                    const pRight = dockPos === 'right' ? dockReserve : 12;
-                    const availW = Math.max(320, vw - pLeft - pRight);
-                    const availH = Math.max(240, vh - pTop - pBottom);
-                    const extraW = Math.max(240, Math.min(availW, Math.round(extra.width || 900)));
-                    const extraH = Math.max(222, Math.min(availH, Math.round((extra.height || 640) + 42)));
-                    const extraId = `win-linux-${win.appSessionId}-${extra.view}`;
-                    const z = ++nextZRef.current;
-                    setWindows((prev) => {
-                      if (prev.some((w) => w.id === extraId)) return prev;
-                      return [
-                        ...prev,
-                        {
+                >
+                  {win.kind === 'browser' && (
+                    <ChromiumWindowBody
+                      tabs={tabs}
+                      activeTabId={activeTabId}
+                      subscribeVideoFrame={subscribeVideoFrame}
+                      desktopNodes={desktopNodes}
+                      allNodes={allNodes}
+                      volume={volume}
+                      muted={muted}
+                      defaultUrl={
+                        meta.preferences.browser?.defaultUrl || DEFAULT_BROWSER_PREFERENCES.defaultUrl
+                      }
+                      maxDpr={
+                        vp.isScaled && vp.width <= 1366
+                          ? 1
+                          : meta.preferences.stream?.maxDpr ?? 2
+                      }
+                      smoothBuffer={Boolean(meta.preferences.stream?.smoothBuffer)}
+                      pingMs={pingMs}
+                      sendWs={sendWs}
+                      onOpenFolder={openFolderWindow}
+                      onVfsSaved={refreshVfs}
+                      onNotify={pushToast}
+                      browserCursor={browserCursor}
+                    />
+                  )}
+
+                  {win.kind === 'preview' && win.previewNodePath && (
+                    <PreviewWindow
+                      initialPath={win.previewNodePath}
+                      allNodes={allNodes}
+                      onTitleChange={(nextTitle, nextPath) =>
+                        updateWindowBoundsById(win.id, {
+                          title: nextTitle,
+                          previewNodePath: nextPath,
+                        })
+                      }
+                      onVfsSaved={refreshVfs}
+                      onSetWallpaper={handleSetWallpaperFromNode}
+                      onOpenContextMenu={(x, y, node) =>
+                        setCtxMenu({
+                          x,
+                          y,
+                          target: { kind: 'nodes', dirPath: node.parentPath, nodes: [node] },
+                        })
+                      }
+                      onNotify={pushToast}
+                    />
+                  )}
+
+                  {win.kind === 'terminal' && win.terminalSessionId && (
+                    <TerminalWindow
+                      sessionId={win.terminalSessionId}
+                      cwdPath={win.terminalCwd}
+                      initialCommand={win.terminalInitialCommand}
+                      fontSize={meta.preferences.terminal?.fontSize ?? 13}
+                      cursorBlink={meta.preferences.terminal?.cursorBlink ?? true}
+                      theme={meta.preferences.theme || 'dark'}
+                      onClipboardSync={syncClipboardAcrossDesktop}
+                      onExit={() => closeWindowById(win.id)}
+                    />
+                  )}
+
+                  {win.kind === 'vscode' && (
+                    <VSCodeWindow
+                      folderPath={win.folderPath}
+                      directUrl={win.vscodeUrl}
+                      theme={meta.preferences.theme || 'dark'}
+                      onClipboardSync={syncClipboardAcrossDesktop}
+                      onOpenNewWindow={(req) =>
+                        openVSCodeWindow({
+                          folderPath: req.folderPath || win.folderPath,
+                          url: req.url,
+                          width: req.width,
+                          height: req.height,
+                          forceNew: true,
+                        })
+                      }
+                    />
+                  )}
+
+                  {win.kind === 'web-app' && (
+                    <WebAppWindow
+                      url={win.webAppUrl || 'https://www.google.com'}
+                      appName={win.title}
+                      onTitleChange={(nextTitle) =>
+                        updateWindowBoundsById(win.id, { title: nextTitle })
+                      }
+                      onOpenInChrome={(targetUrl) => openPrimaryBrowser(targetUrl)}
+                      onNotify={pushToast}
+                    />
+                  )}
+
+                  {win.kind === 'linux-app' && win.appSessionId && (
+                    <LinuxAppWindow
+                      sessionId={win.appSessionId}
+                      viewId={win.appViewId || 'main'}
+                      appName={win.title}
+                      isFocused={focusedWindowId === win.id}
+                      externalDropHighlighted={externalDropTarget === `linux-app:${win.appSessionId}`}
+                      scrollSensitivity={meta.preferences.stream?.scrollSensitivity ?? 1.0}
+                      smoothBuffer={Boolean(meta.preferences.stream?.smoothBuffer)}
+                      pingMs={pingMs}
+                      onVfsChanged={refreshVfs}
+                      onClipboardSync={syncClipboardAcrossDesktop}
+                      onLockScreen={activateLockScreen}
+                      onNotify={pushToast}
+                      onReady={() => {
+                        setWindows((prev) =>
+                          prev.map((w) =>
+                            w.id === win.id && w.launching ? { ...w, launching: false } : w
+                          )
+                        );
+                        focusWindow(win.id);
+                      }}
+                      onTitleChange={(nextTitle) =>
+                        updateWindowBoundsById(win.id, { title: nextTitle })
+                      }
+                      onWindowOpened={(extra) => {
+                        const curVp = vpRef.current;
+                        const vw = curVp.width;
+                        const vh = curVp.height;
+                        const pTop = dockPos === 'top' ? dockReserve : 12;
+                        const pBottom = dockPos === 'bottom' ? dockReserve : 12;
+                        const pLeft = dockPos === 'left' ? dockReserve : 12;
+                        const pRight = dockPos === 'right' ? dockReserve : 12;
+                        const availW = Math.max(320, vw - pLeft - pRight);
+                        const availH = Math.max(240, vh - pTop - pBottom);
+                        const extraW = Math.max(
+                          240,
+                          Math.min(availW, Math.round(extra.width || 900))
+                        );
+                        const extraH = Math.max(
+                          222,
+                          Math.min(availH, Math.round((extra.height || 640) + 42))
+                        );
+                        const extraId = `win-linux-${win.appSessionId}-${extra.view}`;
+                        const z = ++nextZRef.current;
+                        upsertWindow({
                           id: extraId,
                           kind: 'linux-app',
                           title: extra.title || win.title,
@@ -2473,388 +2950,426 @@ export default function App() {
                           minimized: false,
                           maximized: false,
                           zIndex: z,
-                        },
-                      ];
-                    });
-                    setFocusedWindowId(extraId);
-                    setTimeout(() => {
-                      setWindows((prev) =>
-                        prev.map((w) => (w.id === extraId && w.launching ? { ...w, launching: false } : w))
-                      );
-                    }, 10000);
-                  }}
-                  onAppExit={() => {
-                    setWindows((prev) => prev.filter((w) => w.id !== win.id));
-                  }}
-                />
-              )}
+                          displayId: win.displayId || displayIdRef.current,
+                        });
+                        setFocusedWindowId(extraId);
+                        setTimeout(() => {
+                          setWindows((prev) =>
+                            prev.map((w) =>
+                              w.id === extraId && w.launching ? { ...w, launching: false } : w
+                            )
+                          );
+                        }, 10000);
+                      }}
+                      onAppExit={() => {
+                        setWindows((prev) => prev.filter((w) => w.id !== win.id));
+                      }}
+                    />
+                  )}
 
-              {win.kind === 'app-store' && (
-                <AppStoreWindow
-                  runtime={linuxRuntime}
-                  apps={linuxApps}
-                  allowInstall={allowAppInstall}
-                  onRefreshApps={refreshApps}
-                  onLaunchApp={(app, opts) =>
-                    launchLinuxApp({
-                      appId: app.id,
-                      command: app.command,
-                      appName: app.name,
-                      iconName: app.iconName,
-                      needsNoSandbox: app.needsNoSandbox,
-                      launchMode: app.launchMode,
-                      forceNew: opts?.forceNew,
-                    })
-                  }
-                  onLaunchCustomCommand={(cmd) => {
-                    const trimmed = cmd.trim();
-                    if (/^https?:\/\//i.test(trimmed)) {
-                      openWebAppWindow({
-                        appId: 'custom-web',
-                        url: trimmed,
-                        title: trimmed.replace(/^https?:\/\//i, '').split('/')[0] || 'Web Uygulaması',
-                        forceNew: true,
-                      });
-                      return;
-                    }
-                    launchLinuxApp({
-                      appId: 'custom',
-                      command: trimmed,
-                      appName: trimmed.split(' ')[0] || 'Uygulama',
-                    });
-                  }}
-                  onOpenTerminal={() => openTerminalWindow('/Desktop')}
-                />
-              )}
+                  {win.kind === 'app-store' && (
+                    <AppStoreWindow
+                      runtime={linuxRuntime}
+                      apps={linuxApps}
+                      allowInstall={allowAppInstall}
+                      onRefreshApps={refreshApps}
+                      onLaunchApp={(app, opts) =>
+                        launchLinuxApp({
+                          appId: app.id,
+                          command: app.command,
+                          appName: app.name,
+                          iconName: app.iconName,
+                          needsNoSandbox: app.needsNoSandbox,
+                          launchMode: app.launchMode,
+                          forceNew: opts?.forceNew,
+                        })
+                      }
+                      onLaunchCustomCommand={(cmd) => {
+                        const trimmed = cmd.trim();
+                        if (/^https?:\/\//i.test(trimmed)) {
+                          openWebAppWindow({
+                            appId: 'custom-web',
+                            url: trimmed,
+                            title:
+                              trimmed.replace(/^https?:\/\//i, '').split('/')[0] || 'Web Uygulaması',
+                            forceNew: true,
+                          });
+                          return;
+                        }
+                        launchLinuxApp({
+                          appId: 'custom',
+                          command: trimmed,
+                          appName: trimmed.split(' ')[0] || 'Uygulama',
+                        });
+                      }}
+                      onOpenTerminal={() => openTerminalWindow('/Desktop')}
+                    />
+                  )}
 
-              {win.kind === 'folder' && (
-                <FolderWindow
-                  initialPath={win.folderPath || '/Desktop'}
-                  allNodes={allNodes}
-                  clipboard={clipboard}
-                  externalDropTarget={externalDropTarget}
-                  renamingPath={renamingPath}
-                  onSetRenamingPath={setRenamingPath}
-                  onRenameCommit={handleRenameCommit}
-                  onOpenNode={handleOpenNode}
-                  onPathChangeTitle={(newTitle, newPath) =>
-                    setWindows((prev) =>
-                      prev.map((w) =>
-                        w.id === win.id ? { ...w, title: newTitle, folderPath: newPath } : w
-                      )
-                    )
-                  }
-                  onCreateFolder={(dir) => handleCreateFolder(dir)}
-                  onOpenCustomFileDialog={(dir) => setCustomFileDialog({ parentPath: dir })}
-                  onUploadFiles={handleUploadFiles}
-                  onMoveNodes={handleMoveNodes}
-                  onTrashNodes={(nodes) => handleTrashPaths(nodes.map((n) => n.path))}
-                  onRestoreNodes={handleRestoreNodes}
-                  onEmptyTrash={handleEmptyTrash}
-                  onContextMenu={(x, y, target) => setCtxMenu({ x, y, target })}
-                />
-              )}
+                  {win.kind === 'folder' && (
+                    <FolderWindow
+                      initialPath={win.folderPath || '/Desktop'}
+                      allNodes={allNodes}
+                      clipboard={clipboard}
+                      externalDropTarget={externalDropTarget}
+                      renamingPath={renamingPath}
+                      onSetRenamingPath={setRenamingPath}
+                      onRenameCommit={handleRenameCommit}
+                      onOpenNode={handleOpenNode}
+                      onPathChangeTitle={(newTitle, newPath) =>
+                        updateWindowBoundsById(win.id, { title: newTitle, folderPath: newPath })
+                      }
+                      onCreateFolder={(dir) => handleCreateFolder(dir)}
+                      onOpenCustomFileDialog={(dir) => setCustomFileDialog({ parentPath: dir })}
+                      onUploadFiles={handleUploadFiles}
+                      onMoveNodes={handleMoveNodes}
+                      onTrashNodes={(nodes) => handleTrashPaths(nodes.map((n) => n.path))}
+                      onRestoreNodes={handleRestoreNodes}
+                      onEmptyTrash={handleEmptyTrash}
+                      onContextMenu={(x, y, target) => setCtxMenu({ x, y, target })}
+                    />
+                  )}
 
-              {win.kind === 'properties' && (
-                <PropertiesPane
-                  node={allNodes.find((n) => n.path === win.targetNodePath)}
-                  onOpenNode={handleOpenNode}
-                  onClose={() => setWindows((prev) => prev.filter((w) => w.id !== win.id))}
-                />
-              )}
+                  {win.kind === 'properties' && (
+                    <PropertiesPane
+                      node={allNodes.find((n) => n.path === win.targetNodePath)}
+                      onOpenNode={handleOpenNode}
+                      onClose={() => closeWindowById(win.id)}
+                    />
+                  )}
 
-              {win.kind === 'settings' && (
-                <SettingsWindow
-                  initialTab={win.settingsTab || 'stream'}
-                  meta={meta}
-                  telemetry={telemetry}
-                  pingMs={pingMs}
-                  lastFrameKB={lastFrameKB}
-                  brightness={brightness}
-                  volume={volume}
-                  muted={muted}
-                  authStatus={authStatus}
-                  currentDesktop={currentDesktop}
-                  desktops={desktops}
-                  onUpdatePreferences={handleUpdatePreferences}
-                  onToggleTheme={handleChangeTheme}
-                  onTriggerWallpaperUpload={() => wallpaperUploadRef.current?.click()}
-                  onChangeBrightness={setBrightness}
-                  onChangeVolume={(v) => {
-                    setVolume(v);
-                    if (v > 0 && muted) setMuted(false);
-                  }}
-                  onToggleMute={() => setMuted((m) => !m)}
-                  onOpenTerminal={(dir) => openTerminalWindow(dir || '/Desktop')}
-                  onSwitchDesktop={handleSwitchDesktop}
-                  onCreateDesktop={handleCreateDesktop}
-                  onLockScreen={activateLockScreen}
-                  onPreviewScreensaver={() => {
-                    screensaverStartedAtRef.current = Date.now();
-                    setScreensaverIsPreview(true);
-                    setScreensaverActive(true);
-                  }}
-                  onSendWs={sendWs}
-                  onLogout={handleLogout}
-                  onNotify={pushToast}
-                />
-              )}
+                  {win.kind === 'settings' && (
+                    <SettingsWindow
+                      initialTab={win.settingsTab || 'display'}
+                      meta={meta}
+                      telemetry={telemetry}
+                      pingMs={pingMs}
+                      lastFrameKB={lastFrameKB}
+                      brightness={brightness}
+                      volume={volume}
+                      muted={muted}
+                      authStatus={authStatus}
+                      currentDesktop={currentDesktop}
+                      desktops={desktops}
+                      displayId={displayId}
+                      secondaryConnected={secondaryConnected}
+                      screenDetection={screenDetection}
+                      onDetectDisplays={handleDetectDisplays}
+                      onOpenSecondaryDisplay={handleOpenSecondaryDisplay}
+                      onUpdatePreferences={handleUpdatePreferences}
+                      onToggleTheme={handleChangeTheme}
+                      onTriggerWallpaperUpload={() => wallpaperUploadRef.current?.click()}
+                      onChangeBrightness={setBrightness}
+                      onChangeVolume={(v) => {
+                        setVolume(v);
+                        if (v > 0 && muted) setMuted(false);
+                      }}
+                      onToggleMute={() => setMuted((m) => !m)}
+                      onOpenTerminal={(dir) => openTerminalWindow(dir || '/Desktop')}
+                      onSwitchDesktop={handleSwitchDesktop}
+                      onCreateDesktop={handleCreateDesktop}
+                      onLockScreen={activateLockScreen}
+                      onPreviewScreensaver={() => {
+                        screensaverStartedAtRef.current = Date.now();
+                        setScreensaverIsPreview(true);
+                        setScreensaverActive(true);
+                      }}
+                      onSendWs={sendWs}
+                      onLogout={handleLogout}
+                      onNotify={pushToast}
+                    />
+                  )}
+                </Suspense>
+              </WindowFrame>
+            );
+          })}
+
+          {/* CONTEXT MENU */}
+          {ctxMenu && (
+            <Suspense fallback={null}>
+              <ContextMenu
+                x={ctxMenu.x}
+                y={ctxMenu.y}
+                target={ctxMenu.target}
+                clipboard={clipboard}
+                preferences={meta.preferences}
+                hasTrashItems={trashCount > 0}
+                linuxApps={linuxApps}
+                linuxGuiReady={Boolean(linuxRuntime?.guiReady)}
+                onClose={() => setCtxMenu(null)}
+                onCreateFolder={handleCreateFolder}
+                onCreateQuickFile={handleCreateFile}
+                onOpenCustomFileDialog={(dirPath, pos) =>
+                  setCustomFileDialog({ parentPath: dirPath, pos })
+                }
+                onTriggerUpload={(dirPath) => {
+                  setUploadTargetDir(dirPath);
+                  globalUploadRef.current?.click();
+                }}
+                onTriggerWallpaperUpload={() => wallpaperUploadRef.current?.click()}
+                onSetWallpaperFromNode={handleSetWallpaperFromNode}
+                onOpenNode={handleOpenNode}
+                onOpenNodeWith={handleOpenNodeWith}
+                onSetDefaultOpenWith={handleSetDefaultOpenWith}
+                onStartRename={(node) => setRenamingPath(node.path)}
+                onCopy={(nodes) => setClipboard({ mode: 'copy', paths: nodes.map((n) => n.path) })}
+                onCut={(nodes) => setClipboard({ mode: 'cut', paths: nodes.map((n) => n.path) })}
+                onDuplicate={handleDuplicate}
+                onPaste={handlePaste}
+                onTrash={(nodes) => handleTrashPaths(nodes.map((n) => n.path))}
+                onRestore={handleRestoreNodes}
+                onDeletePermanent={handleDeletePermanent}
+                onEmptyTrash={handleEmptyTrash}
+                onCompressZip={handleCompressZip}
+                onExtractZip={handleExtractZip}
+                onDownloadHost={(node) => {
+                  const a = document.createElement('a');
+                  a.href = buildRawFileUrl(node.path, '&download=1');
+                  a.click();
+                }}
+                onShowProperties={openPropertiesWindow}
+                onOpenChromium={() => openPrimaryBrowser()}
+                onOpenFolderWindow={openFolderWindow}
+                onOpenTerminalInDir={(dirPath) => openTerminalWindow(dirPath)}
+                onOpenSettings={(tab) => openSettingsWindow(tab || 'display')}
+                onUpdatePreferences={handleUpdatePreferences}
+                onCycleWallpaper={() => {
+                  const idx = WALLPAPERS.findIndex((w) => w.id === meta.preferences.wallpaper);
+                  const next = WALLPAPERS[(idx + 1) % WALLPAPERS.length];
+                  handleUpdatePreferences({ wallpaper: next.id });
+                }}
+                onRefresh={refreshVfs}
+              />
             </Suspense>
-          </WindowFrame>
-        );
-      })}
+          )}
 
-      {/* CONTEXT MENU */}
-      {ctxMenu && (
-        <Suspense fallback={null}>
-          <ContextMenu
-            x={ctxMenu.x}
-            y={ctxMenu.y}
-            target={ctxMenu.target}
-            clipboard={clipboard}
-            preferences={meta.preferences}
-            hasTrashItems={trashCount > 0}
+          {/* CUSTOM FILE EXTENSION CREATOR */}
+          {customFileDialog && (
+            <Suspense fallback={null}>
+              <NewCustomFileModal
+                parentPath={customFileDialog.parentPath}
+                onClose={() => setCustomFileDialog(null)}
+                onCreate={(fileName) => {
+                  const { parentPath, pos } = customFileDialog;
+                  setCustomFileDialog(null);
+                  handleCreateFile(parentPath, fileName, pos);
+                }}
+              />
+            </Suspense>
+          )}
+
+          {/* TOAST NOTIFICATIONS */}
+          <div
+            className={`fixed ${
+              (meta.preferences.dock?.position || 'bottom') === 'bottom'
+                ? 'bottom-28 right-5'
+                : (meta.preferences.dock?.position || 'bottom') === 'right'
+                ? 'bottom-5 right-28'
+                : 'bottom-5 right-5'
+            } z-[9970] flex flex-col gap-2 w-76 pointer-events-none`}
+          >
+            {toasts.map((t) => (
+              <div
+                key={t.id}
+                style={{ boxShadow: 'var(--os-shadow)' }}
+                className="pointer-events-auto p-3.5 rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] flex items-start gap-2.5 text-xs text-[var(--os-text)]"
+              >
+                {t.kind === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-[var(--os-text)] shrink-0 mt-0.5" />
+                ) : t.kind === 'error' || t.kind === 'warning' ? (
+                  <TriangleAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                ) : (
+                  <Info className="w-4 h-4 text-[var(--os-text-secondary)] shrink-0 mt-0.5" />
+                )}
+                <div className="flex-1 min-w-0">
+                  <div className="font-medium text-[var(--os-text)]">{t.title}</div>
+                  <div className="text-[11px] text-[var(--os-text-muted)] mt-0.5">{t.message}</div>
+                  {t.actionLabel && t.onAction && (
+                    <button
+                      onClick={() => {
+                        t.onAction?.();
+                        setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                      }}
+                      className="mt-2 px-2.5 py-1 rounded-lg bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] text-[11px] font-semibold"
+                    >
+                      {t.actionLabel}
+                    </button>
+                  )}
+                </div>
+                <button
+                  onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                  className="text-[var(--os-text-subtle)] hover:text-[var(--os-text)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <RestartSplashOverlay statusText={restartingStage} />
+
+          {/* LINUX WORKSPACE OVERVIEW OVERLAY */}
+          {workspaceOverviewOpen && (
+            <Suspense fallback={null}>
+              <WorkspaceOverview
+                open={workspaceOverviewOpen}
+                desktops={desktops}
+                currentDesktop={currentDesktop}
+                windows={windows}
+                wallpaperId={meta.preferences.wallpaper}
+                theme={meta.preferences.theme || 'dark'}
+                onClose={() => setWorkspaceOverviewOpen(false)}
+                onSwitchDesktop={handleSwitchDesktop}
+                onCreateDesktop={handleCreateDesktop}
+                onRenameDesktop={handleRenameDesktop}
+                onDeleteDesktop={handleDeleteDesktop}
+                onCopyDesktopLink={handleCopyDesktopLink}
+              />
+            </Suspense>
+          )}
+
+          {/* CUSTOMIZABLE DOCK / PANEL */}
+          <Taskbar
+            windows={visibleWindows}
+            focusedWindowId={focusedWindowId}
+            allNodes={allNodes}
+            telemetry={telemetry}
+            pingMs={pingMs}
+            notificationHistory={notificationHistory}
+            theme={meta.preferences.theme || 'dark'}
+            dock={{ ...DEFAULT_DOCK_PREFERENCES, ...(meta.preferences.dock || {}) }}
+            brightness={brightness}
+            volume={volume}
+            muted={muted}
+            nightLight={Boolean(displayPrefs.nightLight)}
+            displayId={displayId}
+            hasSecondaryDisplay={multiDisplayAvailable}
+            displayResolutionLabel={`${activeResShort} (${vp.width}×${vp.height})`}
+            currentDesktop={currentDesktop}
+            desktops={desktops}
             linuxApps={linuxApps}
             linuxGuiReady={Boolean(linuxRuntime?.guiReady)}
-            onClose={() => setCtxMenu(null)}
-            onCreateFolder={handleCreateFolder}
-            onCreateQuickFile={handleCreateFile}
-            onOpenCustomFileDialog={(dirPath, pos) => setCustomFileDialog({ parentPath: dirPath, pos })}
-            onTriggerUpload={(dirPath) => {
-              setUploadTargetDir(dirPath);
-              globalUploadRef.current?.click();
+            useFirefoxIcon={false}
+            primaryBrowserLabel="Google Chrome"
+            authEnabled={authStatus.enabled}
+            onSwitchDesktop={handleSwitchDesktop}
+            onCreateDesktop={handleCreateDesktop}
+            onDeleteDesktop={handleDeleteDesktop}
+            onCopyDesktopLink={handleCopyDesktopLink}
+            onOpenWorkspaceOverview={() => setWorkspaceOverviewOpen(true)}
+            onToggleNightLight={() =>
+              handleUpdatePreferences({ display: { nightLight: !displayPrefs.nightLight } })
+            }
+            onOpenSecondaryDisplay={handleOpenSecondaryDisplay}
+            onMoveWindowToDisplay={handleMoveWindowToDisplay}
+            onChangeBrightness={setBrightness}
+            onChangeVolume={(v) => {
+              setVolume(v);
+              if (v > 0 && muted) setMuted(false);
             }}
-            onTriggerWallpaperUpload={() => wallpaperUploadRef.current?.click()}
-            onSetWallpaperFromNode={handleSetWallpaperFromNode}
+            onToggleMute={() => setMuted((m) => !m)}
+            onToggleTheme={handleChangeTheme}
+            onClearNotifications={() => setNotificationHistory([])}
+            onOpenBrowser={(opts) => openPrimaryBrowser(opts)}
+            onOpenTerminal={() => openTerminalWindow('/Desktop')}
+            onOpenAppStore={openAppStoreWindow}
+            onOpenSettings={(tab) => openSettingsWindow(tab || 'display')}
+            onLaunchLinuxApp={(app, opts) =>
+              launchLinuxApp({
+                appId: app.id,
+                command: app.command,
+                appName: app.name,
+                iconName: app.iconName,
+                needsNoSandbox: app.needsNoSandbox,
+                launchMode: app.launchMode,
+                forceNew: opts?.forceNew,
+              })
+            }
+            onOpenFolder={openFolderWindow}
             onOpenNode={handleOpenNode}
-            onOpenNodeWith={handleOpenNodeWith}
-            onSetDefaultOpenWith={handleSetDefaultOpenWith}
-            onStartRename={(node) => setRenamingPath(node.path)}
-            onCopy={(nodes) => setClipboard({ mode: 'copy', paths: nodes.map((n) => n.path) })}
-            onCut={(nodes) => setClipboard({ mode: 'cut', paths: nodes.map((n) => n.path) })}
-            onDuplicate={handleDuplicate}
-            onPaste={handlePaste}
-            onTrash={(nodes) => handleTrashPaths(nodes.map((n) => n.path))}
-            onRestore={handleRestoreNodes}
-            onDeletePermanent={handleDeletePermanent}
-            onEmptyTrash={handleEmptyTrash}
-            onCompressZip={handleCompressZip}
-            onExtractZip={handleExtractZip}
-            onDownloadHost={(node) => {
-              const a = document.createElement('a');
-              a.href = buildRawFileUrl(node.path, '&download=1');
-              a.click();
+            onCloseWindow={closeWindowById}
+            onToggleWindowFromTaskbar={(winId) => {
+              const target = visibleWindows.find((w) => w.id === winId);
+              if (!target) return;
+              if (target.minimized) focusWindow(winId);
+              else if (focusedWindowId === winId) minimizeWindowById(winId);
+              else focusWindow(winId);
             }}
-            onShowProperties={openPropertiesWindow}
-            onOpenChromium={() => openPrimaryBrowser()}
-            onOpenFolderWindow={openFolderWindow}
-            onOpenTerminalInDir={(dirPath) => openTerminalWindow(dirPath)}
-            onOpenSettings={(tab) => openSettingsWindow(tab || 'stream')}
-            onUpdatePreferences={handleUpdatePreferences}
-            onCycleWallpaper={() => {
-              const idx = WALLPAPERS.findIndex((w) => w.id === meta.preferences.wallpaper);
-              const next = WALLPAPERS[(idx + 1) % WALLPAPERS.length];
-              handleUpdatePreferences({ wallpaper: next.id });
-            }}
-            onRefresh={refreshVfs}
+            onLockScreen={activateLockScreen}
+            onReboot={refreshVfs}
+            onHardReset={handleHardReset}
+            onLogout={handleLogout}
           />
-        </Suspense>
-      )}
 
-      {/* CUSTOM FILE EXTENSION CREATOR */}
-      {customFileDialog && (
-        <Suspense fallback={null}>
-          <NewCustomFileModal
-            parentPath={customFileDialog.parentPath}
-            onClose={() => setCustomFileDialog(null)}
-            onCreate={(fileName) => {
-              const { parentPath, pos } = customFileDialog;
-              setCustomFileDialog(null);
-              handleCreateFile(parentPath, fileName, pos);
-            }}
-          />
-        </Suspense>
-      )}
+          {/* ANIMATED SCREENSAVER */}
+          {displayId === 1 && screensaverActive && !locked && (
+            <Suspense fallback={null}>
+              <ScreensaverOverlay
+                active
+                scene={meta.preferences.screensaver?.scene || DEFAULT_SCREENSAVER_PREFERENCES.scene}
+                customVideoUrl={meta.preferences.screensaver?.customVideoUrl}
+                currentWallpaperId={meta.preferences.wallpaper}
+                currentCustomWallpaper={meta.preferences.customWallpaper}
+                theme={meta.preferences.theme || 'dark'}
+                requirePassword={Boolean(
+                  authStatus.enabled && (meta.preferences.screensaver?.requirePassword ?? true)
+                )}
+                onDismiss={handleDismissScreensaver}
+              />
+            </Suspense>
+          )}
 
-      {/* TOP-RIGHT SLIDE-IN FULLSCREEN RECOMMENDATION */}
-      {(meta.preferences.ui?.showFullscreenNotice ?? true) && (
-        <FullscreenNotice locked={locked || screensaverActive} />
-      )}
+          {/* LOCK SCREEN */}
+          {locked && (
+            <Suspense fallback={null}>
+              <LockScreenOverlay
+                locked
+                style={meta.preferences.lockScreen?.style || DEFAULT_LOCK_SCREEN_PREFERENCES.style}
+                showClock={meta.preferences.lockScreen?.showClock ?? true}
+                requirePassword={meta.preferences.lockScreen?.requirePassword ?? true}
+                wallpaperId={meta.preferences.wallpaper}
+                customWallpaper={meta.preferences.customWallpaper}
+                theme={meta.preferences.theme || 'dark'}
+                authStatus={authStatus}
+                lockClock={lockClock}
+                onUnlock={unlockDesktop}
+                onLogout={authStatus.enabled ? handleLogout : undefined}
+              />
+            </Suspense>
+          )}
 
-      {/* TOAST NOTIFICATIONS */}
-      <div
-        className={`fixed ${
-          (meta.preferences.dock?.position || 'bottom') === 'bottom'
-            ? 'bottom-28 right-5'
-            : (meta.preferences.dock?.position || 'bottom') === 'right'
-            ? 'bottom-5 right-28'
-            : 'bottom-5 right-5'
-        } z-[9970] flex flex-col gap-2 w-76 pointer-events-none`}
-      >
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            style={{ boxShadow: 'var(--os-shadow)' }}
-            className="pointer-events-auto p-3.5 rounded-2xl bg-[var(--os-surface-2)] border border-[var(--os-border-strong)] flex items-start gap-2.5 text-xs text-[var(--os-text)]"
-          >
-            {t.kind === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-[var(--os-text)] shrink-0 mt-0.5" />
-            ) : t.kind === 'error' || t.kind === 'warning' ? (
-              <TriangleAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-            ) : (
-              <Info className="w-4 h-4 text-[var(--os-text-secondary)] shrink-0 mt-0.5" />
-            )}
-            <div className="flex-1 min-w-0">
-              <div className="font-medium text-[var(--os-text)]">{t.title}</div>
-              <div className="text-[11px] text-[var(--os-text-muted)] mt-0.5">{t.message}</div>
-              {t.actionLabel && t.onAction && (
-                <button
-                  onClick={() => {
-                    t.onAction?.();
-                    setToasts((prev) => prev.filter((x) => x.id !== t.id));
-                  }}
-                  className="mt-2 px-2.5 py-1 rounded-lg bg-[var(--os-accent-bg)] text-[var(--os-accent-fg)] text-[11px] font-semibold"
-                >
-                  {t.actionLabel}
-                </button>
-              )}
-            </div>
-            <button
-              onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-              className="text-[var(--os-text-subtle)] hover:text-[var(--os-text)]"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ))}
+          {/* OFFLINE / DISCONNECTED BLUR OVERLAY */}
+          {(!isBrowserOnline || wsDisconnected) && (
+            <Suspense fallback={null}>
+              <OfflineBannerOverlay
+                offline
+                onRetry={() => {
+                  setIsBrowserOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
+                  setWsReconnectNonce((n) => n + 1);
+                  refreshVfs();
+                }}
+              />
+            </Suspense>
+          )}
+
+          {/* NIGHT LIGHT WARM FILTER OVERLAY */}
+          {displayPrefs.nightLight && (
+            <div
+              data-testid="night-light-overlay"
+              style={{ backgroundColor: 'rgba(255, 138, 42, 0.13)' }}
+              className="pointer-events-none fixed inset-0 z-[9996]"
+            />
+          )}
+
+          {/* BRIGHTNESS OVERLAY */}
+          {brightness < 100 && (
+            <div
+              style={{ opacity: (100 - brightness) / 100 }}
+              className="pointer-events-none fixed inset-0 z-[9997] bg-black"
+            />
+          )}
+        </DisplayProvider>
       </div>
-
-      {/* CUSTOMIZABLE DOCK / PANEL */}
-      <Taskbar
-        windows={windows}
-        focusedWindowId={focusedWindowId}
-        allNodes={allNodes}
-        telemetry={telemetry}
-        pingMs={pingMs}
-        notificationHistory={notificationHistory}
-        theme={meta.preferences.theme || 'dark'}
-        dock={{ ...DEFAULT_DOCK_PREFERENCES, ...(meta.preferences.dock || {}) }}
-        brightness={brightness}
-        volume={volume}
-        muted={muted}
-        currentDesktop={currentDesktop}
-        desktops={desktops}
-        linuxApps={linuxApps}
-        linuxGuiReady={Boolean(linuxRuntime?.guiReady)}
-        useFirefoxIcon={false}
-        primaryBrowserLabel="Google Chrome"
-        authEnabled={authStatus.enabled}
-        onSwitchDesktop={handleSwitchDesktop}
-        onCreateDesktop={handleCreateDesktop}
-        onDeleteDesktop={handleDeleteDesktop}
-        onCopyDesktopLink={handleCopyDesktopLink}
-        onChangeBrightness={setBrightness}
-        onChangeVolume={(v) => {
-          setVolume(v);
-          if (v > 0 && muted) setMuted(false);
-        }}
-        onToggleMute={() => setMuted((m) => !m)}
-        onToggleTheme={handleChangeTheme}
-        onClearNotifications={() => setNotificationHistory([])}
-        onOpenBrowser={(opts) => openPrimaryBrowser(opts)}
-        onOpenTerminal={() => openTerminalWindow('/Desktop')}
-        onOpenAppStore={openAppStoreWindow}
-        onOpenSettings={(tab) => openSettingsWindow(tab || 'stream')}
-        onLaunchLinuxApp={(app, opts) =>
-          launchLinuxApp({
-            appId: app.id,
-            command: app.command,
-            appName: app.name,
-            iconName: app.iconName,
-            needsNoSandbox: app.needsNoSandbox,
-            launchMode: app.launchMode,
-            forceNew: opts?.forceNew,
-          })
-        }
-        onOpenFolder={openFolderWindow}
-        onOpenNode={handleOpenNode}
-        onCloseWindow={closeWindowById}
-        onToggleWindowFromTaskbar={(winId) => {
-          const target = windows.find((w) => w.id === winId);
-          if (!target) return;
-          if (target.minimized) focusWindow(winId);
-          else if (focusedWindowId === winId) {
-            setWindows((prev) =>
-              prev.map((w) => (w.id === winId ? { ...w, minimized: true } : w))
-            );
-            setFocusedWindowId(null);
-          } else {
-            focusWindow(winId);
-          }
-        }}
-        onLockScreen={activateLockScreen}
-        onReboot={refreshVfs}
-        onLogout={handleLogout}
-      />
-
-      {/* ANIMATED SCREENSAVER */}
-      {screensaverActive && !locked && (
-        <Suspense fallback={null}>
-          <ScreensaverOverlay
-            active
-            scene={meta.preferences.screensaver?.scene || DEFAULT_SCREENSAVER_PREFERENCES.scene}
-            customVideoUrl={meta.preferences.screensaver?.customVideoUrl}
-            currentWallpaperId={meta.preferences.wallpaper}
-            currentCustomWallpaper={meta.preferences.customWallpaper}
-            theme={meta.preferences.theme || 'dark'}
-            requirePassword={Boolean(
-              authStatus.enabled && (meta.preferences.screensaver?.requirePassword ?? true)
-            )}
-            onDismiss={handleDismissScreensaver}
-          />
-        </Suspense>
-      )}
-
-      {/* LOCK SCREEN */}
-      {locked && (
-        <Suspense fallback={null}>
-          <LockScreenOverlay
-            locked
-            style={meta.preferences.lockScreen?.style || DEFAULT_LOCK_SCREEN_PREFERENCES.style}
-            showClock={meta.preferences.lockScreen?.showClock ?? true}
-            requirePassword={meta.preferences.lockScreen?.requirePassword ?? true}
-            wallpaperId={meta.preferences.wallpaper}
-            customWallpaper={meta.preferences.customWallpaper}
-            theme={meta.preferences.theme || 'dark'}
-            authStatus={authStatus}
-            lockClock={lockClock}
-            onUnlock={unlockDesktop}
-            onLogout={authStatus.enabled ? handleLogout : undefined}
-          />
-        </Suspense>
-      )}
-
-      {/* OFFLINE / DISCONNECTED BLUR OVERLAY */}
-      {(!isBrowserOnline || wsDisconnected) && (
-        <Suspense fallback={null}>
-          <OfflineBannerOverlay
-            offline
-            onRetry={() => {
-              setIsBrowserOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
-              setWsReconnectNonce((n) => n + 1);
-              refreshVfs();
-            }}
-          />
-        </Suspense>
-      )}
-
-      {/* BRIGHTNESS OVERLAY */}
-      {brightness < 100 && (
-        <div
-          style={{ opacity: (100 - brightness) / 100 }}
-          className="pointer-events-none fixed inset-0 z-[9997] bg-black"
-        />
-      )}
     </div>
   );
 }

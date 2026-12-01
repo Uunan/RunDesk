@@ -307,6 +307,7 @@ export const vfsApi = {
         | 'terminal'
         | 'ui'
         | 'dock'
+        | 'display'
         | 'media'
         | 'screensaver'
         | 'lockScreen'
@@ -317,6 +318,7 @@ export const vfsApi = {
         terminal?: Partial<DesktopMeta['preferences']['terminal']>;
         ui?: Partial<DesktopMeta['preferences']['ui']>;
         dock?: Partial<DesktopMeta['preferences']['dock']>;
+        display?: Partial<NonNullable<DesktopMeta['preferences']['display']>>;
         media?: Partial<NonNullable<DesktopMeta['preferences']['media']>>;
         screensaver?: Partial<NonNullable<DesktopMeta['preferences']['screensaver']>>;
         lockScreen?: Partial<NonNullable<DesktopMeta['preferences']['lockScreen']>>;

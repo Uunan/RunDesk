@@ -1165,11 +1165,11 @@ def main() -> None:
         cwnd_cap = 8.0 if smooth_buffer else 5.0
         cwnd_frames = max(3.0, min(cwnd_cap, cwnd_frames))
         max_in_flight = max(3, min(int(cwnd_cap), int(cwnd_frames)))
-        base_byte_cap = 340_000 if smooth_buffer else 220_000
+        base_byte_cap = 1_350_000 if smooth_buffer else 900_000
         if congestion_level >= 2 or queue_delay_sec > 0.14:
-            max_inflight_bytes = int(base_byte_cap * 0.55)
+            max_inflight_bytes = int(base_byte_cap * 0.45)
         elif congestion_level == 1 or queue_delay_sec > 0.085:
-            max_inflight_bytes = int(base_byte_cap * 0.75)
+            max_inflight_bytes = int(base_byte_cap * 0.72)
         else:
             max_inflight_bytes = base_byte_cap
 

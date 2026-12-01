@@ -32,7 +32,7 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '2.5.0';
+export const TAMGA_VERSION = '2.6.6';
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',
@@ -186,7 +186,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
       sameSite: 'lax',
       httpOnly: true,
     });
-    webAppProxy.handleOpen(req, res, desktopId, vfs.getInstanceRoot());
+    webAppProxy.handleOpen(req, res, desktopId, vfs?.getInstanceRoot());
   });
 
   app.post('/web-app-proxy/sync-chrome-cookies', (req, res) => {
@@ -707,6 +707,17 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     res.json({ ok: true });
   });
 
+  app.post('/api/system/hard-reset', async (req, res) => {
+    try {
+      const desktopId = extractReqDesktopId(req);
+      const vfs = vfsInstances.get(desktopId);
+      await linuxDisplayBridge.hardResetDesktop(desktopId, vfs?.getInstanceRoot());
+      res.json({ ok: true, desktopId });
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
   app.post('/api/apps/install', (req, res) => {
     try {
       if (!config.linuxApps.allowInstall) {
@@ -841,7 +852,9 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     try {
       const created = registry.createNewDesktop(req.body?.name);
       getDesktopContext(created.id);
-      res.json({ desktop: created, desktops: registry.list() });
+      const list = registry.list();
+      broadcastToDesktop('*', { type: 'desktops_updated', desktops: list });
+      res.json({ desktop: created, desktops: list });
     } catch (e) {
       res.status(400).json({ error: (e as Error).message });
     }
@@ -850,7 +863,9 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
   app.patch('/api/desktops/:id', (req, res) => {
     try {
       const updated = registry.renameDesktop(req.params.id, String(req.body?.name || ''));
-      res.json({ desktop: updated, desktops: registry.list() });
+      const list = registry.list();
+      broadcastToDesktop('*', { type: 'desktops_updated', desktops: list });
+      res.json({ desktop: updated, desktops: list });
     } catch (e) {
       res.status(400).json({ error: (e as Error).message });
     }
@@ -864,6 +879,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
       linuxDisplayBridge.destroyDesktopSessions(id);
       vfsInstances.delete(id);
       const remaining = registry.deleteDesktop(id);
+      broadcastToDesktop('*', { type: 'desktops_updated', desktops: remaining });
       res.json({ desktops: remaining });
     } catch (e) {
       res.status(400).json({ error: (e as Error).message });
@@ -1376,7 +1392,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
 
   broadcastToDesktop = (targetDesktopId: string, payload: Record<string, unknown>) => {
     for (const client of desktopWss.clients as Set<TrackedSocket>) {
-      if ((client.desktopId || 'main') === targetDesktopId) {
+      if (targetDesktopId === '*' || (client.desktopId || 'main') === targetDesktopId) {
         sendJson(client, payload);
       }
     }
@@ -1501,6 +1517,15 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
             break;
           case 'camera_stop':
             mediaBridge.stopCameraFeed();
+            break;
+          case 'display_sync':
+            if (msg.payload && typeof msg.payload === 'object') {
+              for (const client of desktopWss.clients as Set<TrackedSocket>) {
+                if (client !== ws && (client.desktopId || 'main') === desktopId) {
+                  sendJson(client, { type: 'display_sync', payload: msg.payload });
+                }
+              }
+            }
             break;
         }
       } catch {

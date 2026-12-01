@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ClipboardState, DesktopMeta, VFSNode } from '../../types/os';
+import { useDisplayViewport } from '../../contexts/DisplayContext';
 import {
   ComputeSystemIcon,
   FileIcon,
@@ -110,6 +111,9 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
   onExternalDropHover,
   onDropFilesOnLinuxApp,
 }) => {
+  const vp = useDisplayViewport();
+  const vpRef = useRef(vp);
+  vpRef.current = vp;
   const containerRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const ghostElRef = useRef<HTMLDivElement>(null);
@@ -241,14 +245,8 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
   );
 
   const clampDesktopPos = (pos: { x: number; y: number }) => {
-    const maxX = Math.max(
-      PAD_X,
-      (typeof window !== 'undefined' ? window.innerWidth : 1280) - sizeConfig.cellW - 8
-    );
-    const maxY = Math.max(
-      PAD_Y,
-      (typeof window !== 'undefined' ? window.innerHeight : 800) - 86 - sizeConfig.cellH
-    );
+    const maxX = Math.max(PAD_X, vp.width - sizeConfig.cellW - 8);
+    const maxY = Math.max(PAD_Y, vp.height - 86 - sizeConfig.cellH);
     return {
       x: Math.max(10, Math.min(maxX, Math.round(pos.x))),
       y: Math.max(10, Math.min(maxY, Math.round(pos.y))),
@@ -269,14 +267,11 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
       }
     });
     return map;
-  }, [systemIcons, meta.positions, meta.preferences.autoArrange, sizeConfig]);
+  }, [systemIcons, meta.positions, meta.preferences.autoArrange, sizeConfig, vp.width, vp.height]);
 
   const nodePositions = useMemo(() => {
     const map: Record<string, { x: number; y: number }> = {};
-    const usableHeight = Math.max(
-      340,
-      (typeof window !== 'undefined' ? window.innerHeight : 860) - 165
-    );
+    const usableHeight = Math.max(300, vp.height - 165);
     const maxRows = Math.max(3, Math.floor(usableHeight / sizeConfig.cellH));
 
     sortedNodes.forEach((node, idx) => {
@@ -294,7 +289,7 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
       }
     });
     return map;
-  }, [sortedNodes, systemIcons.length, meta.positions, meta.preferences.autoArrange, sizeConfig]);
+  }, [sortedNodes, systemIcons.length, meta.positions, meta.preferences.autoArrange, sizeConfig, vp.width, vp.height]);
 
   useEffect(() => {
     if (!renamingPath) return;
@@ -326,8 +321,11 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
 
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
+      const curVp = vpRef.current;
+      const lp = curVp.toLogicalPoint(e.clientX, e.clientY);
+
       if (marquee && e.pointerId === marquee.pointerId) {
-        const next = { ...marquee, currX: e.clientX, currY: e.clientY };
+        const next = { ...marquee, currX: lp.x, currY: lp.y };
         setMarquee(next);
         const minX = Math.min(next.startX, next.currX);
         const maxX = Math.max(next.startX, next.currX);
@@ -354,30 +352,31 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
       const ds = dragStateRef.current;
       if (!ds || e.pointerId !== ds.pointerId) return;
 
-      const dx = e.clientX - ds.startMouseX;
-      const dy = e.clientY - ds.startMouseY;
+      const dx = lp.x - ds.startMouseX;
+      const dy = lp.y - ds.startMouseY;
 
       if (!ds.moved && Math.hypot(dx, dy) > 6) {
         clearLongPress();
         ds.moved = true;
         const cRect = containerRef.current?.getBoundingClientRect();
-        const offX = cRect ? cRect.left : 0;
-        const offY = cRect ? cRect.top : 0;
+        const lRect = cRect ? curVp.toLogicalRect(cRect) : { left: 0, top: 0, width: curVp.width, height: curVp.height - 84 };
+        const screenX = curVp.offsetX + (lRect.left + ds.origX + dx) * curVp.scale;
+        const screenY = curVp.offsetY + (lRect.top + ds.origY + dy) * curVp.scale;
         if (ds.kind === 'vfs') {
           setActiveGhost({
             kind: 'vfs',
             node: ds.node,
             count: ds.dragPaths.length,
-            initialX: offX + ds.origX + dx,
-            initialY: offY + ds.origY + dy,
+            initialX: screenX,
+            initialY: screenY,
           });
         } else {
           setActiveGhost({
             kind: 'system',
             sysId: ds.sysId,
             label: ds.label,
-            initialX: offX + ds.origX + dx,
-            initialY: offY + ds.origY + dy,
+            initialX: screenX,
+            initialY: screenY,
           });
         }
       }
@@ -385,17 +384,18 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
       if (!ds.moved) return;
 
       const cRect = containerRef.current?.getBoundingClientRect();
-      const offX = cRect ? cRect.left : 0;
-      const offY = cRect ? cRect.top : 0;
-      const contW = cRect ? cRect.width : window.innerWidth;
-      const contH = cRect ? cRect.height : window.innerHeight - 84;
-      const nextX = Math.max(10, Math.min(contW - sizeConfig.cellW, ds.origX + dx));
-      const nextY = Math.max(10, Math.min(contH - sizeConfig.cellH, ds.origY + dy));
+      const lRect = cRect
+        ? curVp.toLogicalRect(cRect)
+        : { left: 0, top: 0, width: curVp.width, height: curVp.height - 84 };
+      const nextX = Math.max(10, Math.min(lRect.width - sizeConfig.cellW, ds.origX + dx));
+      const nextY = Math.max(10, Math.min(lRect.height - sizeConfig.cellH, ds.origY + dy));
       ds.currX = nextX;
       ds.currY = nextY;
 
       if (ghostElRef.current) {
-        ghostElRef.current.style.transform = `translate3d(${offX + nextX}px, ${offY + nextY}px, 0) scale(1.04)`;
+        const sx = curVp.offsetX + (lRect.left + nextX) * curVp.scale;
+        const sy = curVp.offsetY + (lRect.top + nextY) * curVp.scale;
+        ghostElRef.current.style.transform = `translate3d(${sx}px, ${sy}px, 0) scale(${(1.04 * curVp.scale).toFixed(3)})`;
       }
 
       // System icons can ONLY be repositioned on desktop — NEVER dropped into folders, Trash, or apps!
@@ -555,15 +555,17 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
         onSelectPaths([]);
         if (renamingPath) onSetRenamingPath(null);
 
+        const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
+
         if (e.pointerType === 'touch') {
           clearLongPress();
-          const cx = e.clientX;
-          const cy = e.clientY;
+          const rawX = e.clientX;
+          const rawY = e.clientY;
           longPressTimerRef.current = setTimeout(() => {
-            onContextMenu(cx, cy, {
+            onContextMenu(rawX, rawY, {
               kind: 'desktop',
               dirPath: '/Desktop',
-              spawnPos: { x: cx - 40, y: cy - 40 },
+              spawnPos: { x: lp.x - 40, y: lp.y - 40 },
             });
           }, 520);
           return;
@@ -571,19 +573,20 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
 
         setMarquee({
           pointerId: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          currX: e.clientX,
-          currY: e.clientY,
+          startX: lp.x,
+          startY: lp.y,
+          currX: lp.x,
+          currY: lp.y,
         });
       }}
       onContextMenu={(e) => {
         if (e.target !== containerRef.current) return;
         e.preventDefault();
+        const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
         onContextMenu(e.clientX, e.clientY, {
           kind: 'desktop',
           dirPath: '/Desktop',
-          spawnPos: { x: e.clientX - 40, y: e.clientY - 40 },
+          spawnPos: { x: lp.x - 40, y: lp.y - 40 },
         });
       }}
       onDragOver={(e) => {
@@ -643,13 +646,15 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
               onSelectPaths([]);
               handleTapOrDoubleOpen(sys.id, e.pointerType, sys.onOpen);
 
+              const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
+
               if (e.pointerType === 'touch') {
                 clearLongPress();
-                const cx = e.clientX;
-                const cy = e.clientY;
+                const rawX = e.clientX;
+                const rawY = e.clientY;
                 longPressTimerRef.current = setTimeout(() => {
                   dragStateRef.current = null;
-                  sys.onContext(cx, cy);
+                  sys.onContext(rawX, rawY);
                 }, 520);
               }
 
@@ -658,8 +663,8 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
                 pointerId: e.pointerId,
                 sysId: sys.id,
                 label: sys.label,
-                startMouseX: e.clientX,
-                startMouseY: e.clientY,
+                startMouseX: lp.x,
+                startMouseY: lp.y,
                 origX: pos.x,
                 origY: pos.y,
                 currX: pos.x,
@@ -735,14 +740,16 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
 
               handleTapOrDoubleOpen(node.path, e.pointerType, () => onOpenNode(node));
 
+              const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
+
               if (e.pointerType === 'touch') {
                 clearLongPress();
-                const cx = e.clientX;
-                const cy = e.clientY;
+                const rawX = e.clientX;
+                const rawY = e.clientY;
                 longPressTimerRef.current = setTimeout(() => {
                   dragStateRef.current = null;
                   const targetNodes = sortedNodes.filter((n) => nextSel.includes(n.path));
-                  onContextMenu(cx, cy, {
+                  onContextMenu(rawX, rawY, {
                     kind: 'nodes',
                     dirPath: '/Desktop',
                     nodes: targetNodes,
@@ -755,8 +762,8 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
                 pointerId: e.pointerId,
                 node,
                 dragPaths: nextSel.includes(node.path) ? nextSel : [node.path],
-                startMouseX: e.clientX,
-                startMouseY: e.clientY,
+                startMouseX: lp.x,
+                startMouseY: lp.y,
                 origX: basePos.x,
                 origY: basePos.y,
                 currX: basePos.x,
@@ -847,7 +854,8 @@ export const DesktopCanvas: React.FC<DesktopCanvasProps> = ({
               left: 0,
               top: 0,
               width: sizeConfig.cellW - 6,
-              transform: `translate3d(${activeGhost.initialX}px, ${activeGhost.initialY}px, 0) scale(1.04)`,
+              transformOrigin: 'top left',
+              transform: `translate3d(${activeGhost.initialX}px, ${activeGhost.initialY}px, 0) scale(${(1.04 * vp.scale).toFixed(3)})`,
             }}
             className="fixed z-[9999] pointer-events-none flex flex-col items-center p-2 rounded-2xl"
           >

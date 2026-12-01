@@ -181,6 +181,22 @@ html.theme-transitioning * {
   100% { opacity: 1; transform: translateX(0) scale(1); }
 }
 
+/* Workspace overview: backdrop fades/blurs in, strip springs up */
+@keyframes os-overview-in {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+@keyframes os-overview-strip {
+  0% { opacity: 0; transform: translateY(8px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+.overview-backdrop {
+  animation: os-overview-in 90ms ease-out both;
+}
+.overview-strip {
+  animation: os-overview-strip 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 .flyout-pop-up {
   animation: os-flyout-up 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transform-origin: bottom center;

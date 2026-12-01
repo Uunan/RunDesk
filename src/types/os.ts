@@ -41,6 +41,27 @@ export interface UiPreferences {
   showFullscreenNotice: boolean;
 }
 
+export type DisplayResolutionId =
+  | 'auto'
+  | '1920x1080'
+  | '1600x900'
+  | '1440x900'
+  | '1366x768'
+  | '1280x800'
+  | '1280x720'
+  | '1024x640';
+
+export interface DisplayPreferences {
+  resolution: DisplayResolutionId;
+  scalingMode: 'fit' | 'center';
+  uiScale: number;
+  refreshRate: 30 | 45 | 60;
+  nightLight: boolean;
+  nightLightStrength: number;
+  multiMonitorLayout: 'extend-right' | 'extend-left';
+  secondaryResolution: DisplayResolutionId;
+}
+
 export interface MediaPreferences {
   speakerDeviceId: string;
   micEnabled: boolean;
@@ -97,6 +118,7 @@ export interface DesktopMeta {
     terminal: TerminalPreferences;
     ui: UiPreferences;
     dock: DockPreferences;
+    display?: DisplayPreferences;
     media?: MediaPreferences;
     screensaver?: ScreensaverPreferences;
     lockScreen?: LockScreenPreferences;
@@ -131,7 +153,18 @@ export const DEFAULT_TERMINAL_PREFERENCES: TerminalPreferences = {
 };
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
-  showFullscreenNotice: true,
+  showFullscreenNotice: false,
+};
+
+export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
+  resolution: 'auto',
+  scalingMode: 'fit',
+  uiScale: 1,
+  refreshRate: 60,
+  nightLight: false,
+  nightLightStrength: 35,
+  multiMonitorLayout: 'extend-right',
+  secondaryResolution: 'auto',
 };
 
 export const DEFAULT_MEDIA_PREFERENCES: MediaPreferences = {
@@ -300,7 +333,14 @@ export interface MediaHardwareStatus {
   cameraNote: string;
 }
 
-export type SettingsTabId = 'stream' | 'dock' | 'appearance' | 'media' | 'terminal' | 'system';
+export type SettingsTabId =
+  | 'display'
+  | 'stream'
+  | 'dock'
+  | 'appearance'
+  | 'media'
+  | 'terminal'
+  | 'system';
 
 export type WindowKind =
   | 'browser'
@@ -318,6 +358,7 @@ export interface OSWindow {
   id: string;
   kind: WindowKind;
   title: string;
+  displayId?: number;
   folderPath?: string;
   previewNodePath?: string;
   vscodeUrl?: string;

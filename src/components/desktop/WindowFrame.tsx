@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minus, X } from 'lucide-react';
+import { ArrowLeftRight, Maximize2, Minus, Monitor, X } from 'lucide-react';
 import type { OSWindow } from '../../types/os';
+import { useDisplayViewport } from '../../contexts/DisplayContext';
 
 export interface ExternalDragInit {
   clientX: number;
@@ -42,6 +43,8 @@ interface WindowFrameProps {
     id: string,
     bounds: Partial<Pick<OSWindow, 'x' | 'y' | 'width' | 'height' | 'maximized' | 'snap'>>
   ) => void;
+  hasSecondaryDisplay?: boolean;
+  onMoveDisplay?: (id: string, targetDisplayId: number) => void;
   headerContent?: React.ReactNode;
   overlayTitlebar?: boolean;
   hiddenUntilReady?: boolean;
@@ -65,6 +68,8 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
   onMinimize,
   onToggleMaximize,
   onUpdateBounds,
+  hasSecondaryDisplay = false,
+  onMoveDisplay,
   headerContent,
   overlayTitlebar = false,
   hiddenUntilReady = false,
@@ -74,6 +79,9 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
   minHeight = 280,
   children,
 }) => {
+  const vp = useDisplayViewport();
+  const vpRef = useRef(vp);
+  vpRef.current = vp;
   const barReserve = Math.max(64, Math.round(dockReserve || BOTTOM_BAR_RESERVE));
   const frameRef = useRef<HTMLDivElement>(null);
   const [snapPreview, setSnapPreview] = useState<'left' | 'right' | 'max' | null>(null);
@@ -129,8 +137,8 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
     interactionRef.current = null;
     setIsInteracting(false);
 
-    const vw = window.innerWidth;
-    const vh = window.innerHeight - barReserve;
+    const vw = vpRef.current.width;
+    const vh = vpRef.current.height - barReserve;
     const activeSnap = snapRef.current;
     snapRef.current = null;
     setSnapPreview(null);
@@ -182,15 +190,15 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
     const handleMoveCoords = (
       coordX: number,
       coordY: number,
-      viewportClientX: number,
-      viewportClientY: number
+      logicalClientX: number,
+      logicalClientY: number
     ) => {
       const state = interactionRef.current;
       const el = frameRef.current;
       if (!state || !el) return;
 
-      const vw = window.innerWidth;
-      const vh = window.innerHeight - barReserve;
+      const vw = vpRef.current.width;
+      const vh = vpRef.current.height - barReserve;
       const dx = coordX - state.startX;
       const dy = coordY - state.startY;
 
@@ -200,9 +208,9 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
           const restoredW = Math.min(state.origW, vw - EDGE_PAD * 2);
           state.origX = Math.max(
             EDGE_PAD,
-            Math.min(vw - restoredW - EDGE_PAD, viewportClientX - restoredW / 2)
+            Math.min(vw - restoredW - EDGE_PAD, logicalClientX - restoredW / 2)
           );
-          state.origY = Math.max(EDGE_PAD, viewportClientY - 18);
+          state.origY = Math.max(EDGE_PAD, logicalClientY - 18);
           state.currW = restoredW;
           state.startX = coordX;
           state.startY = coordY;
@@ -221,9 +229,9 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
         el.style.top = `${nextY}px`;
 
         let nextSnap: 'left' | 'right' | 'max' | null = null;
-        if (viewportClientY <= 10) nextSnap = 'max';
-        else if (viewportClientX <= 12) nextSnap = 'left';
-        else if (viewportClientX >= vw - 12) nextSnap = 'right';
+        if (logicalClientY <= 10) nextSnap = 'max';
+        else if (logicalClientX <= 12) nextSnap = 'left';
+        else if (logicalClientX >= vw - 12) nextSnap = 'right';
 
         if (snapRef.current !== nextSnap) {
           snapRef.current = nextSnap;
@@ -264,10 +272,12 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
       const state = interactionRef.current;
       if (!state) return;
       if (state.pointerId !== null && e.pointerId !== state.pointerId) return;
+      const curVp = vpRef.current;
+      const lp = curVp.toLogicalPoint(e.clientX, e.clientY);
       if (state.mode === 'drag' && state.useScreenCoords) {
-        handleMoveCoords(e.screenX, e.screenY, e.clientX, e.clientY);
+        handleMoveCoords(e.screenX / (curVp.scale || 1), e.screenY / (curVp.scale || 1), lp.x, lp.y);
       } else {
-        handleMoveCoords(e.clientX, e.clientY, e.clientX, e.clientY);
+        handleMoveCoords(lp.x, lp.y, lp.x, lp.y);
       }
     };
 
@@ -285,7 +295,9 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
         finishInteraction();
         return;
       }
-      handleMoveCoords(e.screenX, e.screenY, e.clientX, e.clientY);
+      const curVp = vpRef.current;
+      const lp = curVp.toLogicalPoint(e.clientX, e.clientY);
+      handleMoveCoords(e.screenX / (curVp.scale || 1), e.screenY / (curVp.scale || 1), lp.x, lp.y);
     };
 
     const onMouseUp = () => {
@@ -313,13 +325,14 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
       const w = winRef.current;
       onFocus(w.id);
       setIsInteracting(true);
+      const scaleDiv = vpRef.current.scale || 1;
       interactionRef.current = {
         mode: 'drag',
         pointerId: null,
         useScreenCoords: true,
         sourceWindow: init.sourceWindow || null,
-        startX: init.screenX,
-        startY: init.screenY,
+        startX: init.screenX / scaleDiv,
+        startY: init.screenY / scaleDiv,
         origX: w.x,
         origY: w.y,
         origW: w.width,
@@ -343,13 +356,16 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
             finishInteraction();
             return;
           }
-          const rect = el.getBoundingClientRect();
-          const vcx = rect.left + ev.clientX;
-          const vcy = rect.top + ev.clientY;
-          const vw = window.innerWidth;
-          const vh = window.innerHeight - barReserve;
-          const dx = ev.screenX - state.startX;
-          const dy = ev.screenY - state.startY;
+          const curVp = vpRef.current;
+          const lRect = curVp.toLogicalRect(el.getBoundingClientRect());
+          const vcx = lRect.left + ev.clientX / (curVp.scale || 1);
+          const vcy = lRect.top + ev.clientY / (curVp.scale || 1);
+          const vw = curVp.width;
+          const vh = curVp.height - barReserve;
+          const sx = ev.screenX / (curVp.scale || 1);
+          const sy = ev.screenY / (curVp.scale || 1);
+          const dx = sx - state.startX;
+          const dy = sy - state.startY;
 
           if (state.wasMaximized && Math.hypot(dx, dy) > 8) {
             state.wasMaximized = false;
@@ -357,15 +373,15 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
             state.origX = Math.max(EDGE_PAD, Math.min(vw - restoredW - EDGE_PAD, vcx - restoredW / 2));
             state.origY = Math.max(EDGE_PAD, vcy - 18);
             state.currW = restoredW;
-            state.startX = ev.screenX;
-            state.startY = ev.screenY;
+            state.startX = sx;
+            state.startY = sy;
             el.style.width = `${restoredW}px`;
             el.style.height = `${state.origH}px`;
           }
           if (state.wasMaximized) return;
 
-          const nextX = state.origX + (ev.screenX - state.startX);
-          const nextY = Math.max(EDGE_PAD - 6, Math.min(vh - 36, state.origY + (ev.screenY - state.startY)));
+          const nextX = state.origX + (sx - state.startX);
+          const nextY = Math.max(EDGE_PAD - 6, Math.min(vh - 36, state.origY + (sy - state.startY)));
           state.currX = nextX;
           state.currY = nextY;
           el.style.left = `${nextX}px`;
@@ -410,8 +426,8 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
   const resizeFrame = useCallback(
     (contentWidth: number, contentHeight: number, options?: { center?: boolean }) => {
       const w = winRef.current;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const vw = vpRef.current.width;
+      const vh = vpRef.current.height;
       const pTop = dockPosition === 'top' ? barReserve : EDGE_PAD;
       const pBottom = dockPosition === 'bottom' ? barReserve : EDGE_PAD;
       const pLeft = dockPosition === 'left' ? barReserve : EDGE_PAD;
@@ -460,8 +476,8 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
 
   if (win.minimized) return null;
 
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+  const vw = vp.width;
+  const vh = vp.height;
   const padTop = dockPosition === 'top' ? barReserve : EDGE_PAD;
   const padBottom = dockPosition === 'bottom' ? barReserve : EDGE_PAD;
   const padLeft = dockPosition === 'left' ? barReserve : EDGE_PAD;
@@ -488,12 +504,13 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
     if ((e.target as HTMLElement).closest('[data-no-drag="true"]')) return;
     onFocus(win.id);
     setIsInteracting(true);
+    const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
     interactionRef.current = {
       mode: 'drag',
       pointerId: e.pointerId,
       useScreenCoords: false,
-      startX: e.clientX,
-      startY: e.clientY,
+      startX: lp.x,
+      startY: lp.y,
       origX: win.x,
       origY: win.y,
       origW: win.width,
@@ -511,12 +528,13 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
     e.preventDefault();
     onFocus(win.id);
     setIsInteracting(true);
+    const lp = vpRef.current.toLogicalPoint(e.clientX, e.clientY);
     interactionRef.current = {
       mode: 'resize',
       dir,
       pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
+      startX: lp.x,
+      startY: lp.y,
       origX: win.x,
       origY: win.y,
       origW: win.width,
@@ -567,19 +585,43 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
     </div>
   );
 
+  const curDisp = (win.displayId || 1) > 1 ? 2 : 1;
+  const targetDisp = curDisp === 1 ? 2 : 1;
+  const moveDisplayBtn =
+    hasSecondaryDisplay && onMoveDisplay ? (
+      <button
+        type="button"
+        data-no-drag="true"
+        data-testid={`window-move-display-${win.id}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onMoveDisplay(win.id, targetDisp);
+        }}
+        title={`Ekran ${targetDisp}'e Taşı`}
+        className="px-2 py-1 rounded-lg bg-[var(--os-surface-3)]/85 hover:bg-[var(--os-hover)] border border-[var(--os-border)] text-[10px] font-medium text-[var(--os-text-muted)] hover:text-[var(--os-text)] flex items-center gap-1 shrink-0 transition-colors"
+      >
+        <Monitor className="w-3 h-3" />
+        <ArrowLeftRight className="w-2.5 h-2.5 opacity-75" />
+        <span>E{targetDisp}</span>
+      </button>
+    ) : null;
+
   return (
     <WindowFrameControlContext.Provider value={controlCtx}>
       {snapPreview && (
         <div
           style={{
             zIndex: win.zIndex - 1,
-            left: snapPreview === 'right' ? '50%' : padLeft,
+            left:
+              snapPreview === 'right'
+                ? Math.round(vw - Math.round((vw - EDGE_PAD * 3) / 2) - EDGE_PAD)
+                : padLeft,
             top: padTop,
             width:
               snapPreview === 'max'
-                ? `calc(100vw - ${padLeft + padRight}px)`
-                : `calc(50vw - ${EDGE_PAD * 1.5}px)`,
-            height: `calc(100vh - ${padTop + padBottom}px)`,
+                ? Math.max(320, vw - padLeft - padRight)
+                : Math.round((vw - EDGE_PAD * 3) / 2),
+            height: Math.max(240, vh - padTop - padBottom),
           }}
           className="fixed rounded-2xl bg-[var(--os-active)] border border-[var(--os-border-strong)] pointer-events-none"
         />
@@ -587,6 +629,7 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
 
       <div
         ref={frameRef}
+        data-window-id={win.id}
         style={{
           ...computedStyle,
           boxShadow: isFocused ? 'var(--os-shadow)' : 'var(--os-dock-shadow)',
@@ -621,15 +664,28 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
 
         {overlayTitlebar ? (
           /* Native Window-Controls-Overlay: traffic lights sit directly inside the app's own titlebar */
-          <div
-            style={{
-              top: titlebarMetrics.top,
-              height: titlebarMetrics.height,
-            }}
-            className="absolute left-3.5 z-30 flex items-center select-none pointer-events-auto"
-          >
-            {renderTrafficLights(true)}
-          </div>
+          <>
+            <div
+              style={{
+                top: titlebarMetrics.top,
+                height: titlebarMetrics.height,
+              }}
+              className="absolute left-3.5 z-30 flex items-center select-none pointer-events-auto"
+            >
+              {renderTrafficLights(true)}
+            </div>
+            {moveDisplayBtn && (
+              <div
+                style={{
+                  top: titlebarMetrics.top,
+                  height: titlebarMetrics.height,
+                }}
+                className="absolute right-3.5 z-30 flex items-center select-none pointer-events-auto"
+              >
+                {moveDisplayBtn}
+              </div>
+            )}
+          </>
         ) : (
           /* Minimalist macOS-Style Titlebar */
           <div
@@ -642,10 +698,12 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
             {headerContent ? (
               <div className="flex-1 min-w-0 flex items-center">{headerContent}</div>
             ) : (
-              <div className="flex-1 text-center pr-12 min-w-0">
+              <div className={`flex-1 text-center min-w-0 ${moveDisplayBtn ? '' : 'pr-12'}`}>
                 <span className="text-xs font-medium text-[var(--os-text)] truncate">{win.title}</span>
               </div>
             )}
+
+            {moveDisplayBtn}
           </div>
         )}
 

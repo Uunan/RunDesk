@@ -37,6 +37,7 @@ import {
   type OpenWithTargetId,
 } from '../../utils/openWith';
 import { OriginalAppIcon, TerminalAppIcon } from '../icons/FileIcon';
+import { useDisplayViewport } from '../../contexts/DisplayContext';
 
 export interface ContextMenuItemTarget {
   kind: 'desktop' | 'folder-bg' | 'nodes' | 'recycle-bin-icon' | 'system-icon';
@@ -127,21 +128,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onCycleWallpaper,
   onRefresh,
 }) => {
+  const vp = useDisplayViewport();
+  const initialLp = vp.toLogicalPoint(x, y);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: x, top: y });
+  const [pos, setPos] = useState({ left: initialLp.x, top: initialLp.y });
   const [subMenu, setSubMenu] = useState<'new-file' | 'view' | 'open-with' | null>(null);
 
   useLayoutEffect(() => {
+    const lp = vp.toLogicalPoint(x, y);
     const el = menuRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight - 72;
+    const rect = vp.toLogicalRect(el.getBoundingClientRect());
+    const vw = vp.width;
+    const vh = vp.height - 72;
     setPos({
-      left: Math.max(12, Math.min(x, vw - rect.width - 12)),
-      top: Math.max(12, Math.min(y, vh - rect.height - 12)),
+      left: Math.max(12, Math.min(lp.x, vw - rect.width - 12)),
+      top: Math.max(12, Math.min(lp.y, vh - rect.height - 12)),
     });
-  }, [x, y]);
+  }, [x, y, vp]);
 
   useEffect(() => {
     const handleOutside = (e: PointerEvent) => {
@@ -168,8 +172,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const selectedNodes = target.nodes || [];
   const firstNode = selectedNodes[0];
   const isInTrash = target.dirPath === '/.trash' || Boolean(firstNode?.path.startsWith('/.trash/'));
-  const flipSubLeft = pos.left + 490 > window.innerWidth;
-  const flipSubUp = pos.top + 400 > window.innerHeight - 84;
+  const flipSubLeft = pos.left + 490 > vp.width;
+  const flipSubUp = pos.top + 400 > vp.height - 84;
   const canSetAsWallpaper =
     selectedNodes.length === 1 &&
     Boolean(firstNode) &&

@@ -393,3 +393,55 @@ export const OfflineBannerOverlay: React.FC<OfflineBannerOverlayProps> = ({
     </div>
   );
 };
+
+export const RestartSplashOverlay: React.FC<{
+  statusText: string | null;
+}> = ({ statusText }) => {
+  if (!statusText) return null;
+  return (
+    <div
+      data-testid="restart-splash-overlay"
+      className="fixed inset-0 z-[9999] bg-[#06070a] text-white flex flex-col items-center justify-center select-none overview-backdrop"
+    >
+      <div className="flex flex-col items-center gap-6">
+        {/* Tamga Geometric Emblem */}
+        <div className="relative flex items-center justify-center">
+          <div className="absolute w-28 h-28 rounded-full bg-white/10 blur-2xl animate-pulse" />
+          <div className="relative w-20 h-20 rounded-3xl bg-white/[0.06] border border-white/15 flex items-center justify-center shadow-2xl">
+            <svg
+              viewBox="0 0 64 64"
+              fill="none"
+              className="w-11 h-11 text-white"
+              aria-label="Tamga Logo"
+            >
+              <path
+                d="M12 16H52M32 16V48M20 28L32 40L44 28"
+                stroke="currentColor"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="32" cy="52" r="2.6" fill="currentColor" />
+            </svg>
+          </div>
+        </div>
+
+        <div className="text-center space-y-1.5">
+          <div className="text-lg font-semibold tracking-[0.18em] uppercase text-white/95">
+            TAMGA
+          </div>
+          <div
+            data-testid="restart-splash-status"
+            className="text-xs text-white/60 font-medium"
+          >
+            {statusText}
+          </div>
+        </div>
+
+        {/* Minimal Spinner */}
+        <div className="w-6 h-6 rounded-full border-2 border-white/15 border-t-white/85 animate-spin" />
+      </div>
+    </div>
+  );
+};
+

@@ -45,6 +45,27 @@ export interface UiPreferences {
   showFullscreenNotice: boolean;
 }
 
+export type DisplayResolutionId =
+  | 'auto'
+  | '1920x1080'
+  | '1600x900'
+  | '1440x900'
+  | '1366x768'
+  | '1280x800'
+  | '1280x720'
+  | '1024x640';
+
+export interface DisplayPreferences {
+  resolution: DisplayResolutionId;
+  scalingMode: 'fit' | 'center';
+  uiScale: number;
+  refreshRate: 30 | 45 | 60;
+  nightLight: boolean;
+  nightLightStrength: number;
+  multiMonitorLayout: 'extend-right' | 'extend-left';
+  secondaryResolution: DisplayResolutionId;
+}
+
 export interface MediaPreferences {
   speakerDeviceId: string;
   micEnabled: boolean;
@@ -101,6 +122,7 @@ export interface DesktopMeta {
     terminal: TerminalPreferences;
     ui: UiPreferences;
     dock: DockPreferences;
+    display?: DisplayPreferences;
     media?: MediaPreferences;
     screensaver?: ScreensaverPreferences;
     lockScreen?: LockScreenPreferences;
@@ -135,7 +157,18 @@ export const DEFAULT_TERMINAL_PREFERENCES: TerminalPreferences = {
 };
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
-  showFullscreenNotice: true,
+  showFullscreenNotice: false,
+};
+
+export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
+  resolution: 'auto',
+  scalingMode: 'fit',
+  uiScale: 1,
+  refreshRate: 60,
+  nightLight: false,
+  nightLightStrength: 35,
+  multiMonitorLayout: 'extend-right',
+  secondaryResolution: 'auto',
 };
 
 export const DEFAULT_MEDIA_PREFERENCES: MediaPreferences = {
@@ -443,6 +476,10 @@ export class VFSManager {
               ...DEFAULT_DOCK_PREFERENCES,
               ...(parsed.preferences?.dock || {}),
             },
+            display: {
+              ...DEFAULT_DISPLAY_PREFERENCES,
+              ...(parsed.preferences?.display || {}),
+            },
             media: {
               ...DEFAULT_MEDIA_PREFERENCES,
               ...(parsed.preferences?.media || {}),
@@ -479,6 +516,7 @@ export class VFSManager {
         terminal: { ...DEFAULT_TERMINAL_PREFERENCES },
         ui: { ...DEFAULT_UI_PREFERENCES },
         dock: { ...DEFAULT_DOCK_PREFERENCES },
+        display: { ...DEFAULT_DISPLAY_PREFERENCES },
         media: { ...DEFAULT_MEDIA_PREFERENCES },
         screensaver: { ...DEFAULT_SCREENSAVER_PREFERENCES },
         lockScreen: { ...DEFAULT_LOCK_SCREEN_PREFERENCES },
@@ -1025,13 +1063,14 @@ export class VFSManager {
     preferences?: Partial<
       Omit<
         DesktopMeta['preferences'],
-        'stream' | 'browser' | 'terminal' | 'ui' | 'dock' | 'media' | 'screensaver' | 'lockScreen'
+        'stream' | 'browser' | 'terminal' | 'ui' | 'dock' | 'display' | 'media' | 'screensaver' | 'lockScreen'
       > & {
         stream?: Partial<StreamPreferences>;
         browser?: Partial<BrowserPreferences>;
         terminal?: Partial<TerminalPreferences>;
         ui?: Partial<UiPreferences>;
         dock?: Partial<DockPreferences>;
+        display?: Partial<DisplayPreferences>;
         media?: Partial<MediaPreferences>;
         screensaver?: Partial<ScreensaverPreferences>;
         lockScreen?: Partial<LockScreenPreferences>;
@@ -1048,6 +1087,7 @@ export class VFSManager {
         terminal,
         ui,
         dock,
+        display,
         media,
         screensaver,
         lockScreen,
@@ -1068,6 +1108,13 @@ export class VFSManager {
           : this.meta.preferences.terminal,
         ui: ui ? { ...this.meta.preferences.ui, ...ui } : this.meta.preferences.ui,
         dock: dock ? { ...this.meta.preferences.dock, ...dock } : this.meta.preferences.dock,
+        display: display
+          ? {
+              ...DEFAULT_DISPLAY_PREFERENCES,
+              ...(this.meta.preferences.display || {}),
+              ...display,
+            }
+          : this.meta.preferences.display || { ...DEFAULT_DISPLAY_PREFERENCES },
         media: media
           ? {
               ...DEFAULT_MEDIA_PREFERENCES,

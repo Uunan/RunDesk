@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -242,7 +243,10 @@ function buildChromiumRuntimeFlags(
   if (!alreadyHas('--disable-gpu')) flags.push('--disable-gpu');
   if (!alreadyHas('--disable-gpu-compositing')) flags.push('--disable-gpu-compositing');
   if (!alreadyHas('--disable-gpu-vsync')) flags.push('--disable-gpu-vsync');
-  if (!alreadyHas('--num-raster-threads')) flags.push('--num-raster-threads=2');
+  if (!alreadyHas('--num-raster-threads')) {
+    const rasterThreads = Math.min(4, Math.max(2, os.cpus().length || 2));
+    flags.push(`--num-raster-threads=${rasterThreads}`);
+  }
   if (!alreadyHas('--enable-smooth-scrolling') && !alreadyHas('--disable-smooth-scrolling')) {
     flags.push('--enable-smooth-scrolling');
   }
@@ -666,8 +670,8 @@ export class LinuxAppSession {
     this.displayNum = displayNum;
     this.displayStr = `:${displayNum}`;
 
-    const rawScreenW = Math.max(1024, Math.min(1920, Math.round(opts.viewportWidth || DEFAULT_SCREEN_W)));
-    const rawScreenH = Math.max(580, Math.min(1080, Math.round(opts.viewportHeight || DEFAULT_SCREEN_H)));
+    const rawScreenW = Math.max(1920, Math.min(2560, Math.round(opts.viewportWidth || DEFAULT_SCREEN_W)));
+    const rawScreenH = Math.max(1080, Math.min(1440, Math.round(opts.viewportHeight || DEFAULT_SCREEN_H)));
     this.screenWidth = rawScreenW - (rawScreenW % 2);
     this.screenHeight = rawScreenH - (rawScreenH % 2);
 
@@ -2364,6 +2368,55 @@ export class LinuxDisplayBridge {
     for (const s of Array.from(this.sessions.values())) {
       if (s.desktopId === desktopId) s.close();
     }
+  }
+
+  public async hardResetDesktop(desktopId: string, desktopHomeDir?: string): Promise<void> {
+    this.destroyDesktopSessions(desktopId);
+    if (process.platform === 'linux') {
+      const cleanupDirs: string[] = [];
+      if (desktopHomeDir && fs.existsSync(desktopHomeDir)) {
+        cleanupDirs.push(
+          path.join(desktopHomeDir, '.config', 'google-chrome'),
+          path.join(desktopHomeDir, '.config', 'chromium'),
+          path.join(desktopHomeDir, '.config', 'BraveSoftware'),
+          path.join(desktopHomeDir, '.mozilla', 'firefox')
+        );
+      }
+      const lockNames = new Set([
+        'SingletonLock',
+        'SingletonCookie',
+        'SingletonSocket',
+        '.parentlock',
+        'lock',
+      ]);
+      const removeLocks = (dir: string, depth = 0) => {
+        if (depth > 3 || !fs.existsSync(dir)) return;
+        try {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (lockNames.has(entry.name)) {
+              try {
+                fs.unlinkSync(full);
+              } catch {}
+            } else if (entry.isDirectory()) {
+              removeLocks(full, depth + 1);
+            }
+          }
+        } catch {}
+      };
+      for (const d of cleanupDirs) removeLocks(d);
+
+      // Kill any orphan browser/streamer processes tied to this desktop's home dir
+      if (desktopHomeDir) {
+        try {
+          spawnSync('pkill', ['-9', '-f', desktopHomeDir], {
+            stdio: 'ignore',
+            timeout: 2000,
+          });
+        } catch {}
+      }
+    }
+    await new Promise((r) => setTimeout(r, 350));
   }
 
   public destroyAll(): void {
