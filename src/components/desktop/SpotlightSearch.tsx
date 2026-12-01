@@ -71,6 +71,7 @@ export const SpotlightSearch: React.FC<SpotlightSearchProps> = ({
   }, [open]);
 
   const allItems = useMemo<SpotlightItem[]>(() => {
+    if (!open) return [];
     const items: SpotlightItem[] = [
       {
         id: 'sys-browser',
@@ -225,11 +226,11 @@ export const SpotlightSearch: React.FC<SpotlightSearchProps> = ({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-[9975] bg-black/35 backdrop-blur-sm flex items-start justify-center pt-[15vh] px-4 select-none overview-backdrop"
+      className="fixed inset-0 z-[9975] bg-black/45 flex items-start justify-center pt-[15vh] px-4 select-none"
     >
       <div
         data-testid="spotlight-box"
-        className="w-full max-w-[560px] rounded-2xl bg-[var(--os-surface)]/92 backdrop-blur-2xl border border-[var(--os-border-strong)] shadow-[0_30px_80px_rgba(0,0,0,0.55)] overflow-hidden text-[var(--os-text)] overview-strip"
+        className="w-full max-w-[560px] rounded-2xl bg-[var(--os-surface)] border border-[var(--os-border-strong)] shadow-[0_24px_64px_rgba(0,0,0,0.6)] overflow-hidden text-[var(--os-text)]"
       >
         {/* macOS Spotlight Input Bar */}
         <div className="flex items-center gap-3 px-4 py-3.5 border-b border-[var(--os-border)]">
