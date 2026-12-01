@@ -257,7 +257,7 @@ function buildChromiumRuntimeFlags(
   if (!alreadyHas('--wm-window-animations-disabled')) flags.push('--wm-window-animations-disabled');
   if (!alreadyHas('--disable-features')) {
     flags.push(
-      '--disable-features=UseChromeOSDirectVideoDecoder,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion'
+      '--disable-features=AV1VideoDecoder,LibaomAv1Decoder,UseChromeOSDirectVideoDecoder,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion'
     );
   }
   if (ipv4ProxyPort > 0 && !alreadyHas('--proxy-server')) {
