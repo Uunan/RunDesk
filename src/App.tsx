@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { WorkspaceOverview } from './components/desktop/WorkspaceOverview';
 import { RestartSplashOverlay } from './components/desktop/DesktopOverlays';
+import { SpotlightSearch } from './components/desktop/SpotlightSearch';
 import { flushSync } from 'react-dom';
 import { CheckCircle2, Info, TriangleAlert, X } from 'lucide-react';
 import {
@@ -225,6 +226,7 @@ export default function App() {
   const [screensaverIsPreview, setScreensaverIsPreview] = useState(false);
   const [workspaceOverviewOpen, setWorkspaceOverviewOpen] = useState(false);
   const [restartingStage, setRestartingStage] = useState<string | null>(null);
+  const [spotlightOpen, setSpotlightOpen] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
   const screensaverStartedAtRef = useRef<number>(0);
 
@@ -830,6 +832,27 @@ export default function App() {
     await new Promise((r) => setTimeout(r, 280));
     setRestartingStage(null);
   }, [currentDesktop.id, refreshApps, refreshVfs]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey && e.code === "Space") || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) {
+        e.preventDefault();
+        setSpotlightOpen((v) => !v);
+        return;
+      }
+      if (e.altKey && e.key === "Tab") {
+        e.preventDefault();
+        const cur = windowsRef.current.filter((w) => (w.displayId || 1) === displayIdRef.current && !w.minimized);
+        if (cur.length > 1) {
+          const sorted = [...cur].sort((a, b) => b.zIndex - a.zIndex);
+          const nextWin = sorted[1] || sorted[0];
+          if (nextWin) focusWindow(nextWin.id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [focusWindow]);
 
   const openSettingsWindow = useCallback(
     (initialTab: SettingsTabId = 'display') => {
@@ -3207,6 +3230,26 @@ export default function App() {
           </div>
 
           <RestartSplashOverlay statusText={restartingStage} />
+          <SpotlightSearch
+            open={spotlightOpen}
+            onClose={() => setSpotlightOpen(false)}
+            nodes={desktopNodes}
+            linuxApps={linuxApps}
+            onOpenNode={handleOpenNode}
+            onOpenBrowser={() => openChromiumWindow()}
+            onOpenTerminal={() => openTerminalWindow()}
+            onOpenSettings={(tab) => openSettingsWindow(tab || "display")}
+            onOpenAppStore={() => openAppStoreWindow()}
+            onLaunchLinuxApp={(app) => launchLinuxApp(app)}
+            onToggleTheme={() => handleUpdatePreferences({ theme: meta.preferences.theme === "dark" ? "light" : "dark" })}
+            onToggleNightLight={() =>
+              handleUpdatePreferences({
+                display: { nightLight: !(meta.preferences.display?.nightLight ?? false) },
+              })
+            }
+            onOpenWorkspaces={() => setWorkspaceOverviewOpen(true)}
+            onHardReset={handleHardReset}
+          />
 
           {/* LINUX WORKSPACE OVERVIEW OVERLAY */}
           {workspaceOverviewOpen && (

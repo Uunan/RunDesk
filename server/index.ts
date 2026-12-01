@@ -32,7 +32,7 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '2.6.6';
+export const TAMGA_VERSION = '2.7.0';
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',
@@ -850,8 +850,12 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
 
   app.post('/api/desktops', (req, res) => {
     try {
+      const sourceId = String(req.body?.fromDesktop || extractReqDesktopId(req) || 'main');
+      const sourceCtx = getDesktopContext(sourceId);
       const created = registry.createNewDesktop(req.body?.name);
-      getDesktopContext(created.id);
+      const createdCtx = getDesktopContext(created.id);
+      const srcPrefs = sourceCtx.vfs.getMeta().preferences;
+      createdCtx.vfs.updateMeta({ preferences: srcPrefs });
       const list = registry.list();
       broadcastToDesktop('*', { type: 'desktops_updated', desktops: list });
       res.json({ desktop: created, desktops: list });

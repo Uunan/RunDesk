@@ -554,69 +554,6 @@ export class VFSManager {
     }
     if (fs.existsSync(marker)) return;
 
-    fs.mkdirSync(this.resolveDiskPath('/Desktop/Projeler'), { recursive: true });
-
-    fs.writeFileSync(
-      this.resolveDiskPath('/Desktop/notlar.txt'),
-      `Sanal Masaüstü (${this.desktopId})\n=========================\n- Bu masaüstü diğer sanal masaüstlerinden tamamen bağımsız bir disk ve tarayıcı oturumuna sahiptir.\n- Dosyaları açık klasör pencerelerinin veya Chromium penceresinin üstüne doğrudan sürükleyip bırakabilirsiniz.\n`,
-      'utf-8'
-    );
-
-    fs.writeFileSync(
-      this.resolveDiskPath('/Desktop/baslangic.html'),
-      `<!DOCTYPE html>
-<html lang="tr">
-<head>
-  <meta charset="UTF-8" />
-  <title>Yerel Web Sayfası</title>
-  <style>
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-      background: #141416;
-      color: #f5f5f7;
-    }
-    .box {
-      background: #1c1c1e;
-      border: 1px solid rgba(255,255,255,0.1);
-      border-radius: 18px;
-      padding: 36px;
-      max-width: 460px;
-      text-align: center;
-    }
-    h1 { margin: 0 0 10px; font-size: 22px; font-weight: 600; }
-    p { color: #a1a1a6; line-height: 1.6; font-size: 14px; }
-  </style>
-</head>
-<body>
-  <div class="box">
-    <h1>Yerel HTML Dosyası</h1>
-    <p>Bu sayfa sanal masaüstünüzdeki <code>/Desktop/baslangic.html</code> dosyasından çalışıyor. Üst çubuktan kaynağı düzenleyip kaydedebilirsiniz.</p>
-  </div>
-</body>
-</html>`,
-      'utf-8'
-    );
-
-    fs.writeFileSync(
-      this.resolveDiskPath('/Desktop/Projeler/analiz.py'),
-      `def hesapla(veriler: list[float]) -> dict:\n    toplam = sum(veriler)\n    return {"adet": len(veriler), "ortalama": round(toplam / max(len(veriler), 1), 2)}\n\nif __name__ == "__main__":\n    print(hesapla([14.2, 19.8, 22.4]))\n`,
-      'utf-8'
-    );
-
-    fs.writeFileSync(
-      this.resolveDiskPath('/Desktop/Projeler/ayarlar.json'),
-      JSON.stringify({ desktop: this.desktopId, browser: 'chromium', isolated: true }, null, 2),
-      'utf-8'
-    );
-
-    const zip = new AdmZip();
-    zip.addFile('bilgi.txt', Buffer.from('Sağ tıklayıp Buraya Ayıkla seçeneğiyle çıkartabilirsiniz.\n', 'utf-8'));
-    zip.writeZip(this.resolveDiskPath('/Desktop/arsiv.zip'));
-
     fs.writeFileSync(marker, new Date().toISOString(), 'utf-8');
   }
 
