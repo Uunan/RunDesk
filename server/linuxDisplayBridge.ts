@@ -525,6 +525,8 @@ interface ViewStream {
   offsetY: number;
   lastFrame: Buffer | null;
   streamerProc: ChildProcess | null;
+  webrtcProc?: ChildProcess | null;
+  webrtcBuf?: string;
   streamerMode: 'xdamage' | 'ffmpeg';
   resizeTimer: ReturnType<typeof setTimeout> | null;
   clientAckActive: boolean;
@@ -2093,7 +2095,74 @@ export class LinuxAppSession {
     } catch {}
   }
 
-  public resizeView(viewId: string, width: number, height: number): void {
+  public startWebRtc(viewId: string, bitrateKbps = 3000): void {
+    const view = this.views.get(viewId);
+    if (!view || this.closed) return;
+    this.stopWebRtc(viewId);
+    const scriptPath = resolveHelperPath("gst_webrtc.py");
+    if (!fs.existsSync(scriptPath)) {
+      for (const sub of view.subscribers) {
+        sub.onEvent({ type: "webrtc_error", error: "gst_webrtc.py not found" });
+      }
+      return;
+    }
+    const proc = spawn(
+      "python3",
+      [
+        "-u",
+        scriptPath,
+        this.displayStr,
+        String(view.width),
+        String(view.height),
+        String(this.fps),
+        String(bitrateKbps),
+        String(view.offsetX),
+        String(view.offsetY),
+      ],
+      { env: this.baseEnv, stdio: ["pipe", "pipe", "pipe"] }
+    );
+    view.webrtcProc = proc;
+    view.webrtcBuf = "";
+    proc.stdin?.on("error", () => {});
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      view.webrtcBuf = (view.webrtcBuf || "") + chunk.toString("utf-8");
+      let nl: number;
+      while ((nl = view.webrtcBuf.indexOf("\n")) !== -1) {
+        const line = view.webrtcBuf.slice(0, nl).trim();
+        view.webrtcBuf = view.webrtcBuf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const ev = JSON.parse(line);
+          for (const sub of view.subscribers) sub.onEvent(ev);
+        } catch {}
+      }
+    });
+    proc.on("exit", () => {
+      if (view.webrtcProc === proc) view.webrtcProc = null;
+    });
+  }
+
+  public stopWebRtc(viewId: string): void {
+    const view = this.views.get(viewId);
+    if (!view?.webrtcProc) return;
+    const proc = view.webrtcProc;
+    view.webrtcProc = null;
+    try {
+      if (proc.stdin?.writable) proc.stdin.write(JSON.stringify({ type: "stop" }) + "\n");
+    } catch {}
+    try { proc.kill("SIGTERM"); } catch {}
+  }
+
+  public handleWebRtcSignal(viewId: string, msg: Record<string, unknown>): void {
+    const view = this.views.get(viewId);
+    const proc = view?.webrtcProc;
+    if (!proc?.stdin?.writable) return;
+    try {
+      proc.stdin.write(JSON.stringify(msg) + "\n");
+    } catch {}
+  }
+
+    public resizeView(viewId: string, width: number, height: number): void {
     if (this.closed) return;
     const view = this.views.get(viewId || 'main');
     if (!view) return;

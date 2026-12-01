@@ -59,6 +59,8 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [webrtcActive, setWebrtcActive] = useState(false);
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
   const lastPasteShiftRef = useRef(false);
@@ -168,6 +170,8 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
 
   useEffect(() => {
     let closed = false;
+    let pc: RTCPeerConnection | null = null;
+    setWebrtcActive(false);
     hasGeometryRef.current = false;
     serverDimsRef.current = { width: 0, height: 0 };
     readyFiredRef.current = false;
@@ -553,6 +557,9 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
     };
 
     ws.onopen = () => {
+      if (typeof RTCPeerConnection === "function") {
+        ws.send(JSON.stringify({ type: "webrtc_start", bitrateKbps: 3200 }));
+      }
       if (pingMsRef.current > 0) {
         sendInput({ type: 'net_stats', rttMs: Math.round(pingMsRef.current) });
       }
@@ -585,7 +592,50 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       }
       try {
         const msg = JSON.parse(String(ev.data));
-        if (msg.type === 'title' && typeof msg.title === 'string') {
+        if (msg.type === "webrtc_offer" && typeof msg.sdp === "string") {
+          (async () => {
+            try {
+              if (pc) { try { pc.close(); } catch {} }
+              pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+              pc.ontrack = (ev) => {
+                if (videoRef.current && (ev.streams?.[0] || ev.track)) {
+                  videoRef.current.srcObject = ev.streams?.[0] || new MediaStream([ev.track]);
+                  videoRef.current.play().catch(() => {});
+                  setWebrtcActive(true);
+                  if (!readyFiredRef.current) {
+                    readyFiredRef.current = true;
+                    onReadyRef.current?.();
+                  }
+                }
+              };
+              pc.onicecandidate = (ev) => {
+                if (ev.candidate && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({
+                    type: "webrtc_ice",
+                    candidate: { candidate: ev.candidate.candidate, sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0 },
+                  }));
+                }
+              };
+              pc.onconnectionstatechange = () => {
+                if (pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
+                  setWebrtcActive(false);
+                }
+              };
+              await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+              const ans = await pc.createAnswer();
+              await pc.setLocalDescription(ans);
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "webrtc_answer", sdp: ans.sdp }));
+              }
+            } catch {
+              setWebrtcActive(false);
+            }
+          })();
+        } else if (msg.type === "webrtc_ice" && msg.candidate && pc) {
+          pc.addIceCandidate(msg.candidate).catch(() => {});
+        } else if (msg.type === "webrtc_error") {
+          setWebrtcActive(false);
+        } else if (msg.type === 'title' && typeof msg.title === 'string') {
           onTitleRef.current?.(msg.title);
         } else if (msg.type === 'cursor' && typeof msg.cursor === 'string') {
           setCursorStyle(msg.cursor);
@@ -625,6 +675,7 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
 
     return () => {
       closed = true;
+      if (pc) { try { pc.close(); } catch {} pc = null; }
       triggerPaintRef.current = null;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       for (const slot of readySlots.values()) {

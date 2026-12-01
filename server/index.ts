@@ -32,7 +32,7 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '2.9.0';
+export const TAMGA_VERSION = '3.0.0';
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',
@@ -1690,6 +1690,12 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
           session.resizeView(viewId, Number(msg.width), Number(msg.height));
         } else if (msg.type === 'focus') {
           session.focusView(viewId);
+        } else if (msg.type === 'webrtc_start') {
+          session.startWebRtc(viewId, Number(msg.bitrateKbps) || 3000);
+        } else if (msg.type === 'webrtc_stop') {
+          session.stopWebRtc(viewId);
+        } else if (msg.type === 'webrtc_answer' || msg.type === 'webrtc_ice') {
+          session.handleWebRtcSignal(viewId, msg);
         } else {
           session.sendInput(msg, viewId);
         }
@@ -1697,6 +1703,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     });
 
     ws.on('close', () => {
+      session.stopWebRtc(viewId);
       unsub();
     });
   });
