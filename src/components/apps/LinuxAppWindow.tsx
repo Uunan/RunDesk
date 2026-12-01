@@ -438,7 +438,6 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       if (!smoothBufferRef.current) {
         dropStaleBefore(seq);
       }
-      pendingAckCount += 1;
       const blob = new Blob([bytes as BlobPart], { type: 'image/jpeg' });
       createImageBitmap(blob, { colorSpaceConversion: 'none' })
         .then((bitmap) => {
@@ -471,7 +470,6 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       if (buf.byteLength <= 13) return;
       const arrivedAt = recordFrameArrival('patches');
       const seq = nextSeq++;
-      pendingAckCount += 1;
       const dv = new DataView(buf);
       const rx = dv.getUint16(1, false);
       const ry = dv.getUint16(3, false);
@@ -515,7 +513,6 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
       if (count === 0) return;
 
       const seq = nextSeq++;
-      pendingAckCount += 1;
       let off = 7;
       const jobs: Array<Promise<PaintPatch>> = [];
       for (let i = 0; i < count; i++) {
@@ -571,6 +568,10 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
         const buf = ev.data;
         if (buf.byteLength < 2) return;
         const header = new Uint8Array(buf, 0, 1)[0];
+        if (header === 0x01 || header === 0x03 || header === 0x04) {
+          pendingAckCount += 1;
+          flushAcks();
+        }
         if (header === 0x01) {
           enqueueFullFrame(new Uint8Array(buf, 1));
         } else if (header === 0x03) {

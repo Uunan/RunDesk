@@ -1162,7 +1162,7 @@ def main() -> None:
 
     def recompute_pipeline_window() -> None:
         nonlocal max_in_flight, max_inflight_bytes, cwnd_frames
-        cwnd_cap = 8.0 if smooth_buffer else 5.0
+        cwnd_cap = 10.0 if smooth_buffer else 7.0
         cwnd_frames = max(3.0, min(cwnd_cap, cwnd_frames))
         max_in_flight = max(3, min(int(cwnd_cap), int(cwnd_frames)))
         base_byte_cap = 1_350_000 if smooth_buffer else 900_000
