@@ -28,16 +28,21 @@ libX11 = ctypes.CDLL("libX11.so.6")
 libXdamage = ctypes.CDLL("libXdamage.so.1")
 libtj = ctypes.CDLL("libturbojpeg.so.0")
 
-# Optional compiled C-SIMD box downscaler (~0.35ms for 1080p -> 0.62x) for ultra-fast full-motion streaming
+# Compiled C-SIMD box downscaler + 64x64 Tile-Grid Delta Extractor (~0.2ms for 1080p)
 _fast_scale_fn = None
+_tile_sync_fn = None
+_tile_diff_fn = None
+
 def _init_fast_scaler():
-    global _fast_scale_fn
-    so_path = "/tmp/tamga_fast_scale_v1.so"
-    c_path = "/tmp/tamga_fast_scale_v1.c"
+    global _fast_scale_fn, _tile_sync_fn, _tile_diff_fn
+    so_path = "/tmp/tamga_fast_scale_v3.so"
+    c_path = "/tmp/tamga_fast_scale_v3.c"
     try:
         if not os.path.exists(so_path):
             c_src = r"""
 #include <stdint.h>
+#include <string.h>
+
 void scale_bgrx_box(const uint8_t* __restrict src, int src_stride, int src_w, int src_h,
                     uint8_t* __restrict dst, int dst_stride, int dst_w, int dst_h) {
     const uint32_t x_step = ((uint32_t)src_w << 16) / (uint32_t)dst_w;
@@ -60,18 +65,176 @@ void scale_bgrx_box(const uint8_t* __restrict src, int src_stride, int src_w, in
         }
     }
 }
+
+void tile_sync_rect(const uint8_t* __restrict src, int src_stride,
+                    uint8_t* __restrict prev, int prev_stride,
+                    int rx, int ry, int rw, int rh) {
+    const int row_bytes = rw * 4;
+    for (int y = 0; y < rh; y++) {
+        memcpy(prev + (ry + y) * prev_stride + rx * 4,
+               src + (ry + y) * src_stride + rx * 4,
+               (size_t)row_bytes);
+    }
+}
+
+/* Scans 64x64 tiles inside [hx, hy, hw, hh], returns count of merged dirty rects in out_rects (4 ints each: x,y,w,h).
+ * Also writes total dirty tile pixel area into *out_dirty_area. */
+int tile_diff_extract(const uint8_t* __restrict src, int src_stride,
+                      const uint8_t* __restrict prev, int prev_stride,
+                      int full_w, int full_h,
+                      int hx, int hy, int hw, int hh,
+                      int32_t* out_rects, int max_rects,
+                      int32_t* out_dirty_area) {
+    const int TILE = 64;
+    const int cols = (full_w + TILE - 1) / TILE;
+    const int rows = (full_h + TILE - 1) / TILE;
+    if (cols <= 0 || rows <= 0 || cols > 64 || rows > 64) return -1;
+
+    uint64_t row_mask[64];
+    memset(row_mask, 0, sizeof(row_mask));
+
+    int c0 = hx / TILE; if (c0 < 0) c0 = 0;
+    int r0 = hy / TILE; if (r0 < 0) r0 = 0;
+    int c1 = (hx + hw + TILE - 1) / TILE; if (c1 > cols) c1 = cols;
+    int r1 = (hy + hh + TILE - 1) / TILE; if (r1 > rows) r1 = rows;
+
+    int dirty_area = 0;
+    for (int tr = r0; tr < r1; tr++) {
+        int y0 = tr * TILE;
+        int y1 = y0 + TILE; if (y1 > full_h) y1 = full_h;
+        int th = y1 - y0;
+        for (int tc = c0; tc < c1; tc++) {
+            int x0 = tc * TILE;
+            int x1 = x0 + TILE; if (x1 > full_w) x1 = full_w;
+            int tw = x1 - x0;
+            int changed = 0;
+            /* Fast 2-pixel (64-bit) RGB XOR scan across rows of this 64x64 tile */
+            const int y_step_scan = (hw * hh > 350000) ? 2 : 1;
+            for (int y = y0; y < y1 && !changed; y += y_step_scan) {
+                const uint32_t* sp = (const uint32_t*)(src + y * src_stride + x0 * 4);
+                const uint32_t* pp = (const uint32_t*)(prev + y * prev_stride + x0 * 4);
+                int x = 0;
+                for (; x + 1 < tw; x += 2) {
+                    uint32_t d0 = (sp[x] ^ pp[x]) & 0x00FFFFFFu;
+                    uint32_t d1 = (sp[x+1] ^ pp[x+1]) & 0x00FFFFFFu;
+                    if (d0 | d1) { changed = 1; break; }
+                }
+                if (!changed && x < tw) {
+                    if ((sp[x] ^ pp[x]) & 0x00FFFFFFu) changed = 1;
+                }
+            }
+            if (changed) {
+                row_mask[tr] |= (1ULL << tc);
+                dirty_area += tw * th;
+                if (dirty_area >= (full_w * full_h * 4) / 5) { *out_dirty_area = dirty_area; return -2; }
+            }
+        }
+    }
+    *out_dirty_area = dirty_area;
+    if (dirty_area == 0) return 0;
+
+    /* Extract horizontal tile runs per row and vertically merge matching/overlapping bands */
+    int32_t rects[128 * 4];
+    int n = 0;
+    for (int tr = r0; tr < r1; tr++) {
+        uint64_t m = row_mask[tr];
+        if (!m) continue;
+        int tc = c0;
+        while (tc < c1) {
+            if (!(m & (1ULL << tc))) { tc++; continue; }
+            int sc = tc;
+            while (tc < c1 && (m & (1ULL << tc))) tc++;
+            int ec = tc;
+            int rx = sc * TILE;
+            int ry = tr * TILE;
+            int rx2 = ec * TILE; if (rx2 > full_w) rx2 = full_w;
+            int ry2 = (tr + 1) * TILE; if (ry2 > full_h) ry2 = full_h;
+            int rw = rx2 - rx;
+            int rh = ry2 - ry;
+
+            /* Try merging vertically into an active rect ending at ry with close X span */
+            int merged = 0;
+            for (int i = 0; i < n; i++) {
+                int ix = rects[i*4], iy = rects[i*4+1], iw = rects[i*4+2], ih = rects[i*4+3];
+                if (iy + ih == ry) {
+                    int ix2 = ix + iw;
+                    /* Merge if spans overlap and union wastes <= 1 tile width */
+                    int ux = ix < rx ? ix : rx;
+                    int ux2 = ix2 > rx2 ? ix2 : rx2;
+                    if ((ux2 - ux) <= (iw + rw + TILE)) {
+                        rects[i*4] = ux;
+                        rects[i*4+2] = ux2 - ux;
+                        rects[i*4+3] = (ry + rh) - iy;
+                        merged = 1;
+                        break;
+                    }
+                }
+            }
+            if (!merged && n < 128) {
+                rects[n*4] = rx; rects[n*4+1] = ry; rects[n*4+2] = rw; rects[n*4+3] = rh;
+                n++;
+            }
+        }
+    }
+
+    /* Greedily coalesce closest pairs until n <= max_rects */
+    while (n > max_rects) {
+        int best_i = 0, best_j = 1;
+        int64_t best_waste = INT64_MAX;
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n; j++) {
+                int ux = rects[i*4] < rects[j*4] ? rects[i*4] : rects[j*4];
+                int uy = rects[i*4+1] < rects[j*4+1] ? rects[i*4+1] : rects[j*4+1];
+                int ux2 = (rects[i*4]+rects[i*4+2]) > (rects[j*4]+rects[j*4+2]) ? (rects[i*4]+rects[i*4+2]) : (rects[j*4]+rects[j*4+2]);
+                int uy2 = (rects[i*4+1]+rects[i*4+3]) > (rects[j*4+1]+rects[j*4+3]) ? (rects[i*4+1]+rects[i*4+3]) : (rects[j*4+1]+rects[j*4+3]);
+                int64_t u_area = (int64_t)(ux2 - ux) * (int64_t)(uy2 - uy);
+                int64_t sum_a = (int64_t)rects[i*4+2]*rects[i*4+3] + (int64_t)rects[j*4+2]*rects[j*4+3];
+                int64_t waste = u_area - sum_a;
+                if (waste < best_waste) { best_waste = waste; best_i = i; best_j = j; }
+            }
+        }
+        int ux = rects[best_i*4] < rects[best_j*4] ? rects[best_i*4] : rects[best_j*4];
+        int uy = rects[best_i*4+1] < rects[best_j*4+1] ? rects[best_i*4+1] : rects[best_j*4+1];
+        int ux2 = (rects[best_i*4]+rects[best_i*4+2]) > (rects[best_j*4]+rects[best_j*4+2]) ? (rects[best_i*4]+rects[best_i*4+2]) : (rects[best_j*4]+rects[best_j*4+2]);
+        int uy2 = (rects[best_i*4+1]+rects[best_i*4+3]) > (rects[best_j*4+1]+rects[best_j*4+3]) ? (rects[best_i*4+1]+rects[best_i*4+3]) : (rects[best_j*4+1]+rects[best_j*4+3]);
+        rects[best_i*4] = ux; rects[best_i*4+1] = uy; rects[best_i*4+2] = ux2 - ux; rects[best_i*4+3] = uy2 - uy;
+        for (int k = best_j; k + 1 < n; k++) {
+            rects[k*4] = rects[(k+1)*4]; rects[k*4+1] = rects[(k+1)*4+1];
+            rects[k*4+2] = rects[(k+1)*4+2]; rects[k*4+3] = rects[(k+1)*4+3];
+        }
+        n--;
+    }
+
+    memcpy(out_rects, rects, (size_t)(n * 4) * sizeof(int32_t));
+    return n;
+}
 """
             with open(c_path, "w") as f:
                 f.write(c_src)
             subprocess.run(["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", so_path], check=True, timeout=8)
         lib = ctypes.CDLL(so_path)
-        fn = lib.scale_bgrx_box
-        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                       ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        fn.restype = None
-        _fast_scale_fn = fn
+        sfn = lib.scale_bgrx_box
+        sfn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        sfn.restype = None
+        _fast_scale_fn = sfn
+
+        sync_fn = lib.tile_sync_rect
+        sync_fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        sync_fn.restype = None
+        _tile_sync_fn = sync_fn
+
+        diff_fn = lib.tile_diff_extract
+        diff_fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                            ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.POINTER(ctypes.c_int32)]
+        diff_fn.restype = ctypes.c_int
+        _tile_diff_fn = diff_fn
     except Exception:
         _fast_scale_fn = None
+        _tile_sync_fn = None
+        _tile_diff_fn = None
 
 _init_fast_scaler()
 MOTION_SCALE_FACTOR = float(os.environ.get("TAMGA_MOTION_SCALE", "0.62"))
@@ -846,6 +1009,12 @@ def main() -> None:
     last_sent_bytes = 0
 
     scale_scratch = ctypes.create_string_buffer(2560 * 1440 * 4)
+    c_prev_buf = ctypes.create_string_buffer(2560 * 1440 * 4)
+    c_prev_valid = False
+    c_prev_w = 0
+    c_prev_h = 0
+    c_out_rects = (ctypes.c_int32 * 32)()
+    c_dirty_area = ctypes.c_int32(0)
 
     def compress_and_pack_rect(
         base_data: int,
@@ -858,6 +1027,9 @@ def main() -> None:
         subsamp: int,
         qual: int,
     ) -> bytes | None:
+        if (rw * rh) < 90_000:
+            subsamp = TJSAMP_444
+            qual = max(qual, max_quality)
         src_addr = base_data + ry * stride + rx * bpp
         enc_ptr = ctypes.c_void_p(src_addr)
         enc_w = rw
@@ -921,14 +1093,54 @@ def main() -> None:
         allow_diff: bool = False,
         bypass_dedup: bool = False,
     ) -> tuple[str, tuple[int, int, int, int] | None]:
-        nonlocal last_sent_bytes
+        nonlocal last_sent_bytes, c_prev_valid, c_prev_w, c_prev_h
         try:
             img = img_ptr.contents
             bpp = max(1, int(img.bits_per_pixel) // 8)
             stride = int(img.bytes_per_line)
             base_data = int(img.data)
+            prev_stride = full_w * 4
+            use_c_tiles = (_tile_diff_fn is not None and _tile_sync_fn is not None and bpp == 4 and full_w * full_h * 4 <= len(c_prev_buf))
+            if c_prev_w != full_w or c_prev_h != full_h:
+                c_prev_valid = False
+                c_prev_w = full_w
+                c_prev_h = full_h
 
-            if allow_diff and has_sent_full and not bypass_dedup and not (subsamp == TJSAMP_420 and rects is None):
+            rect_area_sum = sum(r[2] * r[3] for r in rects) if rects else (full_w * full_h)
+            if use_c_tiles and has_sent_full and c_prev_valid and not bypass_dedup and allow_diff and rect_area_sum > int(full_w * full_h * 0.28):
+                if rects and len(rects) >= 1:
+                    hx, hy, hw, hh = rects[0]
+                    for rx0, ry0, rw0, rh0 in rects[1:]:
+                        ux = min(hx, rx0)
+                        uy = min(hy, ry0)
+                        ux2 = max(hx + hw, rx0 + rw0)
+                        uy2 = max(hy + hh, ry0 + rh0)
+                        hx, hy, hw, hh = ux, uy, ux2 - ux, uy2 - uy
+                else:
+                    hx, hy, hw, hh = 0, 0, full_w, full_h
+                rc_n = _tile_diff_fn(
+                    ctypes.c_void_p(base_data), stride,
+                    ctypes.byref(c_prev_buf), prev_stride,
+                    full_w, full_h, hx, hy, hw, hh,
+                    c_out_rects, 6, ctypes.byref(c_dirty_area)
+                )
+                if rc_n == 0:
+                    return "unchanged", None
+                if rc_n > 0 and c_dirty_area.value < int(full_w * full_h * 0.80):
+                    rects = [
+                        (int(c_out_rects[i*4]), int(c_out_rects[i*4+1]), int(c_out_rects[i*4+2]), int(c_out_rects[i*4+3]))
+                        for i in range(rc_n)
+                    ]
+                else:
+                    rects = None
+            elif allow_diff and has_sent_full and not bypass_dedup and rects is not None and rect_area_sum <= int(full_w * full_h * 0.28):
+                has_changes, refined = prev_cache.diff_frame(
+                    base_data, full_w, full_h, stride, bpp, rects
+                )
+                if not has_changes:
+                    return "unchanged", None
+                rects = refined
+            elif allow_diff and has_sent_full and not bypass_dedup and not (subsamp == TJSAMP_420 and rects is None):
                 has_changes, refined = prev_cache.diff_frame(
                     base_data, full_w, full_h, stride, bpp, rects
                 )
@@ -947,9 +1159,13 @@ def main() -> None:
                 pkt[17 : 17 + jlen] = memoryview(jb)
                 write_all(out_fd, pkt)
                 last_sent_bytes = len(pkt)
-                if subsamp != TJSAMP_420 or (rw * rh) < (full_w * full_h) // 2:
+                if use_c_tiles:
+                    _tile_sync_fn(ctypes.c_void_p(base_data), stride, ctypes.byref(c_prev_buf), prev_stride, rx, ry, rw, rh)
                     prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, rects)
-                return "sent", rects[0]
+                elif subsamp != TJSAMP_420 or (rw * rh) < (full_w * full_h) // 2:
+                    prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, rects)
+                degraded_rect = rects[0] if (rw * rh) >= 90_000 and (subsamp != TJSAMP_444 or qual < max_quality) else None
+                return "sent", degraded_rect
 
             if rects and len(rects) > 1:
                 # Pack multiple sparse dirty rectangles atomically into ONE 0x04 packet
@@ -976,10 +1192,16 @@ def main() -> None:
                     pkt[pos : pos + jlen] = jb
                     pos += jlen
                     synced.append((rx, ry, rw, rh))
-                    sent_bbox = union_rects(sent_bbox, (rx, ry, rw, rh))
+                    if (rw * rh) >= 90_000 and (subsamp != TJSAMP_444 or qual < max_quality):
+                        sent_bbox = union_rects(sent_bbox, (rx, ry, rw, rh))
                 write_all(out_fd, pkt)
                 last_sent_bytes = len(pkt)
-                prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, synced)
+                if use_c_tiles:
+                    for srx, sry, srw, srh in synced:
+                        _tile_sync_fn(ctypes.c_void_p(base_data), stride, ctypes.byref(c_prev_buf), prev_stride, srx, sry, srw, srh)
+                    c_prev_valid = True
+                else:
+                    prev_cache.sync_rects(base_data, full_w, full_h, stride, bpp, synced)
                 return "sent", sent_bbox
 
             if (
@@ -998,6 +1220,7 @@ def main() -> None:
                 pkt[17 : 17 + jlen] = jb
                 write_all(out_fd, pkt)
                 last_sent_bytes = len(pkt)
+                c_prev_valid = False
                 return "sent", (0, 0, full_w, full_h)
 
             jpeg_ptr = ctypes.c_void_p()
@@ -1024,7 +1247,11 @@ def main() -> None:
                 ctypes.memmove((ctypes.c_char * jlen).from_buffer(pkt, 5), jpeg_ptr.value, jlen)
                 write_all(out_fd, pkt)
                 last_sent_bytes = len(pkt)
-                prev_cache.sync_full(base_data, full_w, full_h, stride)
+                if use_c_tiles:
+                    _tile_sync_fn(ctypes.c_void_p(base_data), stride, ctypes.byref(c_prev_buf), prev_stride, 0, 0, full_w, full_h)
+                    c_prev_valid = True
+                else:
+                    prev_cache.sync_full(base_data, full_w, full_h, stride)
                 return "sent", (0, 0, full_w, full_h)
             finally:
                 libtj.tjFree(jpeg_ptr)
@@ -1220,7 +1447,7 @@ def main() -> None:
                     ctypes.memmove((ctypes.c_char * jlen).from_buffer(pkt, 17), jpeg_ptr.value, jlen)
                     write_all(out_fd, pkt)
                     last_sent_bytes = len(pkt)
-                    prev_cache.reset()
+                    prev_cache.reset(); c_prev_valid = False
                     return "sent", selected_rects[0]
                 finally:
                     libtj.tjFree(jpeg_ptr)
@@ -1409,7 +1636,7 @@ def main() -> None:
                             if ctype == "resize":
                                 width = max(240, min(1920, int(cmd.get("width", width))))
                                 height = max(180, min(1080, int(cmd.get("height", height))))
-                                prev_cache.reset()
+                                prev_cache.reset(); c_prev_valid = False
                                 force_full = True
                                 pending_damage = None
                                 dirty = True
@@ -1433,7 +1660,7 @@ def main() -> None:
                                 bind_damage(
                                     target_wid if (capture_mode == "pixmap" and target_wid) else root
                                 )
-                                prev_cache.reset()
+                                prev_cache.reset(); c_prev_valid = False
                                 force_full = True
                                 pending_damage = None
                                 dirty = True
@@ -1475,14 +1702,14 @@ def main() -> None:
                                 inflight_bytes = 0
                                 sent_queue.clear()
                                 recompute_pipeline_window()
-                                prev_cache.reset()
+                                prev_cache.reset(); c_prev_valid = False
                                 force_full = True
                                 pending_damage = None
                                 needs_settle = False
                                 settle_rect = None
                                 dirty = True
                             elif ctype == "refresh":
-                                prev_cache.reset()
+                                prev_cache.reset(); c_prev_valid = False
                                 force_full = True
                                 pending_damage = None
                                 dirty = True
