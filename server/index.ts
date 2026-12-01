@@ -32,7 +32,7 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '3.0.0';
+export const TAMGA_VERSION = '3.1.0';
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',

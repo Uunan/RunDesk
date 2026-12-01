@@ -598,6 +598,11 @@ export const LinuxAppWindow: React.FC<LinuxAppWindowProps> = ({
               if (pc) { try { pc.close(); } catch {} }
               pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
               pc.ontrack = (ev) => {
+                try {
+                  const rec = ev.receiver as unknown as { playoutDelayHint?: number; jitterBufferTarget?: number };
+                  if (rec && "playoutDelayHint" in rec) rec.playoutDelayHint = 0;
+                  if (rec && "jitterBufferTarget" in rec) rec.jitterBufferTarget = 0;
+                } catch {}
                 if (videoRef.current && (ev.streams?.[0] || ev.track)) {
                   videoRef.current.srcObject = ev.streams?.[0] || new MediaStream([ev.track]);
                   videoRef.current.play().catch(() => {});
