@@ -147,7 +147,9 @@ function readInitialDisplayId(): 1 | 2 {
 function loadCachedMeta(desktopId: string): { meta: DesktopMeta; fromCache: boolean } {
   if (typeof window === 'undefined') return { meta: DEFAULT_META, fromCache: false };
   try {
-    const raw = localStorage.getItem(`tamga_prefs_v1_${desktopId}`);
+    const raw =
+      localStorage.getItem(`rundesk_prefs_v1_${desktopId}`) ||
+      localStorage.getItem(`tamga_prefs_v1_${desktopId}`);
     if (!raw) return { meta: DEFAULT_META, fromCache: false };
     const p = JSON.parse(raw);
     if (!p || typeof p !== 'object') return { meta: DEFAULT_META, fromCache: false };
@@ -182,7 +184,29 @@ function loadCachedMeta(desktopId: string): { meta: DesktopMeta; fromCache: bool
 
 function saveCachedPrefs(desktopId: string, prefs: DesktopMeta['preferences']): void {
   try {
-    localStorage.setItem(`tamga_prefs_v1_${desktopId}`, JSON.stringify(prefs));
+    localStorage.setItem(`rundesk_prefs_v1_${desktopId}`, JSON.stringify(prefs));
+  } catch {}
+}
+
+function readLockFlag(desktopId: string): boolean {
+  try {
+    return (
+      sessionStorage.getItem(`rundesk_locked_${desktopId}`) === '1' ||
+      sessionStorage.getItem(`tamga_locked_${desktopId}`) === '1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function writeLockFlag(desktopId: string, active: boolean): void {
+  try {
+    if (active) {
+      sessionStorage.setItem(`rundesk_locked_${desktopId}`, '1');
+    } else {
+      sessionStorage.removeItem(`rundesk_locked_${desktopId}`);
+      sessionStorage.removeItem(`tamga_locked_${desktopId}`);
+    }
   } catch {}
 }
 
@@ -191,7 +215,7 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
     enabled: false,
     authenticated: true,
-    serverName: 'TamgaVDesktop',
+    serverName: 'RunDesk',
   });
 
   const [displayId] = useState<1 | 2>(() => readInitialDisplayId());
@@ -214,13 +238,7 @@ export default function App() {
   const [linuxApps, setLinuxApps] = useState<LinuxAppInfo[]>([]);
   const [allowAppInstall, setAllowAppInstall] = useState(true);
 
-  const [locked, setLocked] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem(`tamga_locked_${desktopId}`) === '1';
-    } catch {
-      return false;
-    }
-  });
+  const [locked, setLocked] = useState<boolean>(() => readLockFlag(desktopId));
   const [lockClock, setLockClock] = useState(() => new Date());
   const [screensaverActive, setScreensaverActive] = useState(false);
   const [screensaverIsPreview, setScreensaverIsPreview] = useState(false);
@@ -239,18 +257,14 @@ export default function App() {
   const wsOfflineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activateLockScreen = useCallback(() => {
-    try {
-      sessionStorage.setItem(`tamga_locked_${desktopId}`, '1');
-    } catch {}
+    writeLockFlag(desktopId, true);
     setScreensaverActive(false);
     setScreensaverIsPreview(false);
     setLocked(true);
   }, [desktopId]);
 
   const unlockDesktop = useCallback(() => {
-    try {
-      sessionStorage.removeItem(`tamga_locked_${desktopId}`);
-    } catch {}
+    writeLockFlag(desktopId, false);
     lastActivityRef.current = Date.now();
     setLocked(false);
   }, [desktopId]);
@@ -519,9 +533,7 @@ export default function App() {
   }, [isAuthorized, prefsReady]);
 
   const handleLogout = useCallback(async () => {
-    try {
-      sessionStorage.removeItem(`tamga_locked_${desktopId}`);
-    } catch {}
+    writeLockFlag(desktopId, false);
     setLocked(false);
     try {
       await authApi.logout();
@@ -1861,11 +1873,7 @@ export default function App() {
     setSelectedDesktopPaths([]);
     setRenamingPath(null);
     setCtxMenu(null);
-    try {
-      setLocked(sessionStorage.getItem(`tamga_locked_${nextId}`) === '1');
-    } catch {
-      setLocked(false);
-    }
+    setLocked(readLockFlag(nextId));
     setBridgeDesktopId(nextId);
     setDesktopId(nextId);
   }, []);

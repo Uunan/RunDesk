@@ -613,7 +613,7 @@ export class WebAppProxyManager {
       ? req.headers.cookie
           .split(';')
           .map((c) => c.trim())
-          .filter((c) => c && !c.startsWith('tamga_session='))
+          .filter((c) => c && !c.startsWith('rundesk_session=') && !c.startsWith('tamga_session='))
           .join('; ')
       : '';
     const combinedCookie = [jarCookies, clientCookies].filter(Boolean).join('; ');

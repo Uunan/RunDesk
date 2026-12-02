@@ -1,27 +1,28 @@
 {
-  "name": "tamga-vdesktop",
-  "version": "3.2.0",
+  "name": "rundesk",
+  "version": "3.2.1",
   "private": false,
   "type": "module",
-  "description": "TamgaVDesktop — Self-hostable Linux Virtual Desktop OS platform with native web shell, real Linux terminal, built-in HiDPI Playwright Chromium browser, and seamless native Linux GUI apps.",
+  "description": "RunDesk — Self-hostable Linux Virtual Desktop OS platform with native web shell, real Linux terminal, built-in HiDPI Playwright Chromium browser, and low-latency 60 FPS WebRTC Linux GUI apps.",
   "license": "MIT",
   "author": "Uunan",
-  "homepage": "https://github.com/Uunan/TamgaVDesktop#readme",
+  "homepage": "https://github.com/Uunan/RunDesk#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Uunan/TamgaVDesktop.git"
+    "url": "git+https://github.com/Uunan/RunDesk.git"
   },
   "bugs": {
-    "url": "https://github.com/Uunan/TamgaVDesktop/issues"
+    "url": "https://github.com/Uunan/RunDesk/issues"
   },
   "keywords": [
-    "tamga",
-    "tamga-vdesktop",
+    "rundesk",
+    "run-desk",
     "virtual-desktop",
     "linux-desktop",
     "cloud-desktop",
     "web-os",
     "self-hosted",
+    "webrtc",
     "chromium",
     "firefox",
     "vscode",
@@ -31,8 +32,7 @@
     "node": ">=18.0.0"
   },
   "bin": {
-    "tamga-vdesktop": "dist/cli.js",
-    "tamga": "dist/cli.js"
+    "rundesk": "dist/cli.js"
   },
   "main": "./dist/server.js",
   "exports": {

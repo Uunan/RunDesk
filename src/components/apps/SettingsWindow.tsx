@@ -446,7 +446,7 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
         </div>
 
         <div className="px-2.5 py-2 text-[10px] font-mono text-[var(--os-text-subtle)] flex items-center justify-between border-t border-[var(--os-border)]">
-          <span>TamgaOS</span>
+          <span>RunDesk</span>
           <span>v{sysInfo?.version || authStatus.version || '1.4.0'}</span>
         </div>
       </aside>
@@ -1806,7 +1806,7 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                     style={{ fontSize: `${terminal.fontSize}px` }}
                     className="rounded-xl bg-[#141416] text-[#f5f5f7] font-mono px-3.5 py-2.5 border border-[var(--os-border)]"
                   >
-                    <span className="text-emerald-400">root@tamga</span>:
+                    <span className="text-emerald-400">root@rundesk</span>:
                     <span className="text-blue-400">~/Desktop</span>$ ls
                   </div>
                 </div>

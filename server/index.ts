@@ -18,7 +18,7 @@ import {
   VFSManager,
 } from './vfsManager';
 import { ChromiumCluster, PACKET_AUDIO_PCM, PACKET_VIDEO_JPEG } from './chromiumManager';
-import { hashPassword, loadConfig, saveConfig, type TamgaConfig } from './config';
+import { hashPassword, loadConfig, saveConfig, type RunDeskConfig, type TamgaConfig } from './config';
 import { AuthManager } from './authManager';
 import { TerminalManager } from './terminalManager';
 import { LinuxAppManager } from './linuxAppManager';
@@ -32,7 +32,8 @@ import { VSCodeServerManager } from './vscodeManager';
 import { WebAppProxyManager } from './webAppProxy';
 import { mediaBridge } from './mediaBridge';
 
-export const TAMGA_VERSION = '3.2.0';
+export const RUNDESK_VERSION = '3.2.1';
+export const TAMGA_VERSION = RUNDESK_VERSION;
 
 const MIME_MAP: Record<string, string> = {
   html: 'text/html; charset=utf-8',
@@ -81,17 +82,17 @@ function resolveClientDistDir(): string | null {
 }
 
 export interface StartServerOptions {
-  config?: TamgaConfig;
+  config?: RunDeskConfig;
   configPath?: string;
   host?: string;
   port?: number;
 }
 
-export async function startTamgaServer(opts: StartServerOptions = {}) {
+export async function startRunDeskServer(opts: StartServerOptions = {}) {
   const loaded = opts.config
     ? { config: opts.config, configPath: opts.configPath || '' }
     : loadConfig(opts.configPath);
-  const config: TamgaConfig = {
+  const config: RunDeskConfig = {
     ...loaded.config,
     host: opts.host || loaded.config.host,
     port: opts.port || loaded.config.port,
@@ -169,7 +170,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     if (req.query?.desktop) return sanitizeDesktopId(String(req.query.desktop));
     if (req.headers['x-desktop-id']) return sanitizeDesktopId(String(req.headers['x-desktop-id']));
     const cookieHdr = String(req.headers.cookie || '');
-    const m = cookieHdr.match(/(?:^|;\s*)tamga_web_desktop=([^;]+)/);
+    const m = cookieHdr.match(/(?:^|;\s*)(?:rundesk_web_desktop|tamga_web_desktop)=([^;]+)/);
     if (m) return sanitizeDesktopId(decodeURIComponent(m[1]));
     return 'main';
   }
@@ -181,7 +182,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     }
     const desktopId = resolveWebProxyDesktop(req);
     const { vfs } = getDesktopContext(desktopId);
-    res.cookie('tamga_web_desktop', desktopId, {
+    res.cookie('rundesk_web_desktop', desktopId, {
       path: '/web-app-proxy',
       sameSite: 'lax',
       httpOnly: true,
@@ -350,7 +351,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     res.json({
       ok: true,
       name: config.name,
-      version: TAMGA_VERSION,
+      version: RUNDESK_VERSION,
       uptimeSeconds: Math.floor((Date.now() - bootStartedAt) / 1000),
     });
   });
@@ -366,7 +367,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
       authenticated,
       username: authenticated ? authManager.getUsername() : undefined,
       serverName: config.name,
-      version: TAMGA_VERSION,
+      version: RUNDESK_VERSION,
       hostname: os.hostname(),
     });
   });
@@ -566,7 +567,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
 
     res.json({
       name: config.name,
-      version: TAMGA_VERSION,
+      version: RUNDESK_VERSION,
       hostname: os.hostname(),
       port: config.port,
       dataDir: config.dataDir,
@@ -608,7 +609,7 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
       if (!runtime.guiReady) {
         res.status(400).json({
           error: runtime.isLinux
-            ? `Eksik Linux GUI bağımlılıkları: ${runtime.missingDeps.join(', ')}. Sunucuda 'tamga-vdesktop setup-linux' çalıştırın.`
+            ? `Eksik Linux GUI bağımlılıkları: ${runtime.missingDeps.join(', ')}. Sunucuda 'rundesk setup-linux' çalıştırın.`
             : 'Yerel Linux GUI uygulamaları yalnızca Linux sunucularda çalıştırılabilir.',
         });
         return;
@@ -1756,10 +1757,10 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
     server.listen(config.port, config.host, () => {
       const displayHost = config.host === '0.0.0.0' ? 'localhost' : config.host;
       console.log(
-        `[TamgaVDesktop v${TAMGA_VERSION}] Hazır -> http://${displayHost}:${config.port} (bind: ${config.host}, data: ${config.dataDir})`
+        `[RunDesk v${RUNDESK_VERSION}] Hazır -> http://${displayHost}:${config.port} (bind: ${config.host}, data: ${config.dataDir})`
       );
       if (clientDist) {
-        console.log(`[TamgaVDesktop] Arayüz sunumu aktif -> ${clientDist}`);
+        console.log(`[RunDesk] Arayüz sunumu aktif -> ${clientDist}`);
       }
       setImmediate(() => linuxAppManager.warmUp());
       resolve();
@@ -1768,6 +1769,8 @@ export async function startTamgaServer(opts: StartServerOptions = {}) {
 
   return { server, config };
 }
+
+export const startTamgaServer = startRunDeskServer;
 
 // Auto-start when invoked directly (e.g., `tsx server/index.ts` or `node dist/server.js`), never when bundled inside cli.js
 const selfPath = fileURLToPath(import.meta.url);
@@ -1778,8 +1781,8 @@ const isDirectRun =
 
 if (isDirectRun) {
   const devPort = Number(process.env.PORT || 3001);
-  startTamgaServer({ host: '127.0.0.1', port: devPort }).catch((err) => {
-    console.error('[TamgaVDesktop] Başlatma hatası:', err);
+  startRunDeskServer({ host: '127.0.0.1', port: devPort }).catch((err) => {
+    console.error('[RunDesk] Başlatma hatası:', err);
     process.exit(1);
   });
 }

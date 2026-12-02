@@ -8,11 +8,11 @@ import { createRequire } from 'node:module';
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { chromium } = require('playwright-core');
 
-const BASE = (process.env.TAMGA_URL || 'http://127.0.0.1:4800').replace(/\/$/, '');
-const USER = process.env.TAMGA_USER || 'admin';
-const PASS = process.env.TAMGA_PASS || '';
+const BASE = (process.env.RUNDESK_URL || process.env.TAMGA_URL || 'http://127.0.0.1:4800').replace(/\/$/, '');
+const USER = process.env.RUNDESK_USER || process.env.TAMGA_USER || 'admin';
+const PASS = process.env.RUNDESK_PASS || process.env.TAMGA_PASS || '';
 const LABEL = process.argv[2] || 'current';
-const OUT_FILE = process.argv[3] || `/tmp/tamga-bench-${LABEL}.json`;
+const OUT_FILE = process.argv[3] || `/tmp/rundesk-bench-${LABEL}.json`;
 
 function findLocalBrowser() {
   const candidates = [

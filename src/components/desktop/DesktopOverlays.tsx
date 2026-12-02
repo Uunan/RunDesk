@@ -404,7 +404,7 @@ export const RestartSplashOverlay: React.FC<{
       className="fixed inset-0 z-[9999] bg-[#06070a] text-white flex flex-col items-center justify-center select-none overview-backdrop"
     >
       <div className="flex flex-col items-center gap-6">
-        {/* Tamga Geometric Emblem */}
+        {/* RunDesk Geometric Emblem */}
         <div className="relative flex items-center justify-center">
           <div className="absolute w-28 h-28 rounded-full bg-white/10 blur-2xl animate-pulse" />
           <div className="relative w-20 h-20 rounded-3xl bg-white/[0.06] border border-white/15 flex items-center justify-center shadow-2xl">
@@ -412,23 +412,22 @@ export const RestartSplashOverlay: React.FC<{
               viewBox="0 0 64 64"
               fill="none"
               className="w-11 h-11 text-white"
-              aria-label="Tamga Logo"
+              aria-label="RunDesk Logo"
             >
               <path
-                d="M12 16H52M32 16V48M20 28L32 40L44 28"
+                d="M18 48V16H34C41.732 16 46 20.0294 46 26C46 31.9706 41.732 36 34 36H18M33 36L46 48"
                 stroke="currentColor"
                 strokeWidth="4.2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
-              <circle cx="32" cy="52" r="2.6" fill="currentColor" />
             </svg>
           </div>
         </div>
 
         <div className="text-center space-y-1.5">
           <div className="text-lg font-semibold tracking-[0.18em] uppercase text-white/95">
-            TAMGA
+            RUNDESK
           </div>
           <div
             data-testid="restart-splash-status"

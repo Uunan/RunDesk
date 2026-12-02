@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export interface TamgaConfig {
+export interface RunDeskConfig {
   name: string;
   host: string;
   port: number;
@@ -31,6 +31,8 @@ export interface TamgaConfig {
   };
 }
 
+export type TamgaConfig = RunDeskConfig;
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -53,31 +55,49 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function getDefaultConfigPath(): string {
-  if (process.env.TAMGA_CONFIG) {
-    return path.resolve(process.env.TAMGA_CONFIG);
+  const envPath = process.env.RUNDESK_CONFIG || process.env.TAMGA_CONFIG;
+  if (envPath) {
+    return path.resolve(envPath);
   }
-  const cwdConfig = path.resolve(process.cwd(), 'tamga.config.json');
+  const cwdConfig = path.resolve(process.cwd(), 'rundesk.config.json');
   if (fs.existsSync(cwdConfig)) {
     return cwdConfig;
   }
-  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
-    return '/etc/tamga-vdesktop/config.json';
+  const legacyCwdConfig = path.resolve(process.cwd(), 'tamga.config.json');
+  if (fs.existsSync(legacyCwdConfig)) {
+    return legacyCwdConfig;
   }
-  return path.join(os.homedir(), '.config', 'tamga-vdesktop', 'config.json');
+  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
+    const primary = '/etc/rundesk/config.json';
+    const legacy = '/etc/tamga-vdesktop/config.json';
+    if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
+    return primary;
+  }
+  const userPrimary = path.join(os.homedir(), '.config', 'rundesk', 'config.json');
+  const userLegacy = path.join(os.homedir(), '.config', 'tamga-vdesktop', 'config.json');
+  if (!fs.existsSync(userPrimary) && fs.existsSync(userLegacy)) return userLegacy;
+  return userPrimary;
 }
 
 export function getDefaultDataDir(): string {
-  if (process.env.TAMGA_DATA_DIR) {
-    return path.resolve(process.env.TAMGA_DATA_DIR);
+  const envDir = process.env.RUNDESK_DATA_DIR || process.env.TAMGA_DATA_DIR;
+  if (envDir) {
+    return path.resolve(envDir);
   }
   if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
-    return '/var/lib/tamga-vdesktop';
+    const primary = '/var/lib/rundesk';
+    const legacy = '/var/lib/tamga-vdesktop';
+    if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
+    return primary;
   }
   const localStorage = path.resolve(process.cwd(), 'storage');
   if (fs.existsSync(localStorage)) {
     return localStorage;
   }
-  return path.join(os.homedir(), '.local', 'share', 'tamga-vdesktop');
+  const userPrimary = path.join(os.homedir(), '.local', 'share', 'rundesk');
+  const userLegacy = path.join(os.homedir(), '.local', 'share', 'tamga-vdesktop');
+  if (!fs.existsSync(userPrimary) && fs.existsSync(userLegacy)) return userLegacy;
+  return userPrimary;
 }
 
 export function createDefaultConfig(overrides?: Partial<{
@@ -87,10 +107,10 @@ export function createDefaultConfig(overrides?: Partial<{
   username: string;
   password: string;
   authEnabled: boolean;
-}>): TamgaConfig {
-  const defaultPass = overrides?.password || 'tamga2026';
+}>): RunDeskConfig {
+  const defaultPass = overrides?.password || 'rundesk2026';
   return {
-    name: 'TamgaVDesktop',
+    name: 'RunDesk',
     host: overrides?.host || '0.0.0.0',
     port: overrides?.port || 4800,
     dataDir: overrides?.dataDir || getDefaultDataDir(),
@@ -118,7 +138,7 @@ export function createDefaultConfig(overrides?: Partial<{
   };
 }
 
-export function saveConfig(configPath: string, config: TamgaConfig): void {
+export function saveConfig(configPath: string, config: RunDeskConfig): void {
   const dir = path.dirname(configPath);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', {
@@ -127,11 +147,11 @@ export function saveConfig(configPath: string, config: TamgaConfig): void {
   });
 }
 
-export function loadConfig(explicitPath?: string): { config: TamgaConfig; configPath: string } {
+export function loadConfig(explicitPath?: string): { config: RunDeskConfig; configPath: string } {
   const configPath = explicitPath ? path.resolve(explicitPath) : getDefaultConfigPath();
   const base = createDefaultConfig();
 
-  let fileCfg: Partial<TamgaConfig> = {};
+  let fileCfg: Partial<RunDeskConfig> = {};
   if (fs.existsSync(configPath)) {
     try {
       fileCfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -140,7 +160,7 @@ export function loadConfig(explicitPath?: string): { config: TamgaConfig; config
     }
   }
 
-  const merged: TamgaConfig = {
+  const merged: RunDeskConfig = {
     ...base,
     ...fileCfg,
     auth: {
@@ -157,19 +177,25 @@ export function loadConfig(explicitPath?: string): { config: TamgaConfig; config
     },
   };
 
-  // Environment variable overrides
-  if (process.env.TAMGA_HOST) merged.host = process.env.TAMGA_HOST;
-  if (process.env.TAMGA_PORT || process.env.PORT) {
-    const parsedPort = Number(process.env.TAMGA_PORT || process.env.PORT);
+  // Environment variable overrides (RUNDESK_* primary, TAMGA_* legacy fallback)
+  const envHost = process.env.RUNDESK_HOST || process.env.TAMGA_HOST;
+  if (envHost) merged.host = envHost;
+  const envPort = process.env.RUNDESK_PORT || process.env.TAMGA_PORT || process.env.PORT;
+  if (envPort) {
+    const parsedPort = Number(envPort);
     if (!Number.isNaN(parsedPort) && parsedPort > 0) merged.port = parsedPort;
   }
-  if (process.env.TAMGA_DATA_DIR) merged.dataDir = path.resolve(process.env.TAMGA_DATA_DIR);
-  if (process.env.TAMGA_AUTH_ENABLED !== undefined) {
-    merged.auth.enabled = process.env.TAMGA_AUTH_ENABLED === 'true' || process.env.TAMGA_AUTH_ENABLED === '1';
+  const envDataDir = process.env.RUNDESK_DATA_DIR || process.env.TAMGA_DATA_DIR;
+  if (envDataDir) merged.dataDir = path.resolve(envDataDir);
+  const envAuthEnabled = process.env.RUNDESK_AUTH_ENABLED ?? process.env.TAMGA_AUTH_ENABLED;
+  if (envAuthEnabled !== undefined) {
+    merged.auth.enabled = envAuthEnabled === 'true' || envAuthEnabled === '1';
   }
-  if (process.env.TAMGA_USER) merged.auth.username = process.env.TAMGA_USER;
-  if (process.env.TAMGA_PASSWORD) {
-    merged.auth.passwordHash = hashPassword(process.env.TAMGA_PASSWORD);
+  const envUser = process.env.RUNDESK_USER || process.env.TAMGA_USER;
+  if (envUser) merged.auth.username = envUser;
+  const envPass = process.env.RUNDESK_PASSWORD || process.env.TAMGA_PASSWORD;
+  if (envPass) {
+    merged.auth.passwordHash = hashPassword(envPass);
     merged.auth.enabled = true;
   }
 

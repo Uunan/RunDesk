@@ -78,6 +78,7 @@ function collectPlaywrightRoots(): string[] {
         path.join(home, 'Library', 'Caches', 'ms-playwright'),
         path.join(home, '.cache', 'ms-playwright'),
         '/root/.cache/ms-playwright',
+        '/var/cache/rundesk-playwright',
         '/var/cache/tamga-playwright',
         process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'ms-playwright') : '',
       ].filter(Boolean)
@@ -207,6 +208,8 @@ export function resolvePlaywrightCliPath(): string | null {
     path.resolve(moduleDir, '..', 'node_modules', 'playwright-core', 'cli.js'),
     path.resolve(moduleDir, '..', '..', 'playwright-core', 'cli.js'),
     path.resolve(process.cwd(), 'node_modules', 'playwright-core', 'cli.js'),
+    '/usr/lib/node_modules/rundesk/node_modules/playwright-core/cli.js',
+    '/usr/local/lib/node_modules/rundesk/node_modules/playwright-core/cli.js',
     '/usr/lib/node_modules/tamga-vdesktop/node_modules/playwright-core/cli.js',
     '/usr/lib/node_modules/playwright-core/cli.js',
     '/usr/local/lib/node_modules/tamga-vdesktop/node_modules/playwright-core/cli.js',
@@ -226,7 +229,7 @@ export function installPlaywrightBrowserSync(opts?: { quiet?: boolean; withDeps?
   if (!cliPath) {
     if (existing) return true;
     if (!opts?.quiet) {
-      console.error('[TamgaVDesktop] playwright-core/cli.js bulunamadı.');
+      console.error('[RunDesk] playwright-core/cli.js bulunamadı.');
     }
     return false;
   }
@@ -239,7 +242,7 @@ export function installPlaywrightBrowserSync(opts?: { quiet?: boolean; withDeps?
     : ['', 'https://cdn.npmmirror.com/binaries/playwright'];
 
   if (!opts?.quiet) {
-    console.log('[TamgaVDesktop] Yerleşik Playwright Chromium tarayıcısı kuruluyor...');
+    console.log('[RunDesk] Yerleşik Playwright Chromium tarayıcısı kuruluyor...');
   }
 
   for (let i = 0; i < hosts.length; i++) {
@@ -510,7 +513,7 @@ export class ChromiumCluster {
       }
       if (!executablePath) {
         throw new Error(
-          "Playwright Chromium ikilisi bulunamadı. Sunucuda 'tamga-vdesktop install-browser' çalıştırın."
+          "Playwright Chromium ikilisi bulunamadı. Sunucuda 'rundesk install-browser' çalıştırın."
         );
       }
       this.executableUsed = executablePath;

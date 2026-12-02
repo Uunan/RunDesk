@@ -18,7 +18,7 @@ import {
   findPlaywrightManagedBrowser,
   installPlaywrightBrowserSync,
 } from './chromiumManager';
-import { startTamgaServer, TAMGA_VERSION } from './index';
+import { RUNDESK_VERSION, startRunDeskServer } from './index';
 
 function parseFlags(argv: string[]) {
   const positional: string[] = [];
@@ -64,16 +64,16 @@ function ask(rl: readline.Interface, question: string, fallback: string): Promis
 
 function printHelp() {
   console.log(`
-TamgaVDesktop v${TAMGA_VERSION} — Linux Sanal Masaüstü Platformu
+RunDesk v${RUNDESK_VERSION} — Linux Sanal Masaüstü Platformu
 
 Kullanım:
-  tamga-vdesktop start [seçenekler]         Sunucuyu başlatır
-  tamga-vdesktop init [seçenekler]          Yapılandırma dosyasını oluşturur
-  tamga-vdesktop install-browser            Yerleşik Playwright Chromium tarayıcısını kurar
-  tamga-vdesktop setup-linux [seçenekler]   Linux GUI + Playwright Chromium ortamını kurar
-  tamga-vdesktop service <komut>            systemd servisini yönetir (install|start|stop|restart|status|logs|uninstall)
-  tamga-vdesktop passwd <yeni-parola>       Yönetici parolasını günceller
-  tamga-vdesktop doctor                     Sistem ve bağımlılık teşhisi yapar
+  rundesk start [seçenekler]         Sunucuyu başlatır
+  rundesk init [seçenekler]          Yapılandırma dosyasını oluşturur
+  rundesk install-browser            Yerleşik Playwright Chromium tarayıcısını kurar
+  rundesk setup-linux [seçenekler]   Linux GUI + Playwright Chromium ortamını kurar
+  rundesk service <komut>            systemd servisini yönetir (install|start|stop|restart|status|logs|uninstall)
+  rundesk passwd <yeni-parola>       Yönetici parolasını günceller
+  rundesk doctor                     Sistem ve bağımlılık teşhisi yapar
 
 Seçenekler:
   -p, --port <port>           Dinlenecek port (varsayılan: 4800)
@@ -104,7 +104,7 @@ async function cmdInit(flags: Record<string, string | boolean>) {
 
   if (!nonInteractive && process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    console.log(`\nTamgaVDesktop Kurulum Sihirbazı\nAyar dosyası: ${configPath}\n`);
+    console.log(`\nRunDesk Kurulum Sihirbazı\nAyar dosyası: ${configPath}\n`);
     port = Number(await ask(rl, 'Dinlenecek port', String(port))) || 4800;
     host = await ask(rl, 'Dinlenecek adres (dış erişim için 0.0.0.0)', host);
     dataDir = path.resolve(await ask(rl, 'Veri dizini', dataDir));
@@ -112,11 +112,11 @@ async function cmdInit(flags: Record<string, string | boolean>) {
     authEnabled = authAns.toLowerCase().startsWith('e') || authAns.toLowerCase().startsWith('y');
     if (authEnabled) {
       username = await ask(rl, 'Yönetici kullanıcı adı', username);
-      password = await ask(rl, 'Yönetici parolası', password || 'tamga2026');
+      password = await ask(rl, 'Yönetici parolası', password || 'rundesk2026');
     }
     rl.close();
   } else if (authEnabled && !password) {
-    password = 'tamga2026';
+    password = 'rundesk2026';
   }
 
   const cfg = createDefaultConfig({
@@ -125,7 +125,7 @@ async function cmdInit(flags: Record<string, string | boolean>) {
     dataDir,
     authEnabled,
     username,
-    password: password || 'tamga2026',
+    password: password || 'rundesk2026',
   });
 
   saveConfig(configPath, cfg);
@@ -134,8 +134,8 @@ async function cmdInit(flags: Record<string, string | boolean>) {
   console.log(`  Port       : ${cfg.port} (${cfg.host})`);
   console.log(`  Veri Dizini: ${cfg.dataDir}`);
   console.log(`  Giriş      : ${cfg.auth.enabled ? `Aktif (kullanıcı: ${cfg.auth.username})` : 'Kapalı'}`);
-  console.log(`\nBaşlatmak için:  tamga-vdesktop start --config "${configPath}"`);
-  console.log(`7/24 servis için: tamga-vdesktop service install --config "${configPath}"\n`);
+  console.log(`\nBaşlatmak için:  rundesk start --config "${configPath}"`);
+  console.log(`7/24 servis için: rundesk service install --config "${configPath}"\n`);
 }
 
 function cmdInstallBrowser(flags: Record<string, string | boolean>) {
@@ -190,7 +190,7 @@ fi`);
 
   parts.push('apt-get clean');
 
-  console.log('TamgaVDesktop Linux GUI çalışma ortamı ve Playwright Chromium kuruluyor...');
+  console.log('RunDesk Linux GUI çalışma ortamı ve Playwright Chromium kuruluyor...');
   const res = spawnSync('/bin/bash', ['-c', parts.join('\n')], { stdio: 'inherit' });
   if (res.status !== 0) {
     process.exit(res.status || 1);
@@ -204,7 +204,7 @@ function cmdService(subCmd: string | undefined, flags: Record<string, string | b
     console.error('systemd servis yönetimi yalnızca Linux sunucularda kullanılabilir.');
     process.exit(1);
   }
-  const unitName = 'tamga-vdesktop.service';
+  const unitName = 'rundesk.service';
   const unitPath = `/etc/systemd/system/${unitName}`;
   const configPath = typeof flags.config === 'string' ? path.resolve(flags.config) : getDefaultConfigPath();
 
@@ -215,7 +215,7 @@ function cmdService(subCmd: string | undefined, flags: Record<string, string | b
           port: Number(flags.port || 4800),
           host: String(flags.host || '0.0.0.0'),
           authEnabled: !flags['no-auth'],
-          password: typeof flags.password === 'string' ? flags.password : 'tamga2026',
+          password: typeof flags.password === 'string' ? flags.password : 'rundesk2026',
         });
         saveConfig(configPath, cfg);
         console.log(`Varsayılan yapılandırma oluşturuldu: ${configPath}`);
@@ -223,7 +223,7 @@ function cmdService(subCmd: string | undefined, flags: Record<string, string | b
       const nodeBin = process.execPath;
       const cliEntry = path.resolve(process.argv[1]);
       const unitContent = `[Unit]
-Description=TamgaVDesktop Virtual Desktop Server
+Description=RunDesk Virtual Desktop Server
 After=network-online.target
 Wants=network-online.target
 
@@ -243,8 +243,8 @@ WantedBy=multi-user.target
       execSync('systemctl daemon-reload', { stdio: 'inherit' });
       execSync(`systemctl enable --now ${unitName}`, { stdio: 'inherit' });
       console.log(`\n✓ ${unitName} kuruldu ve başlatıldı.`);
-      console.log(`  Durum  : tamga-vdesktop service status`);
-      console.log(`  Loglar : tamga-vdesktop service logs`);
+      console.log(`  Durum  : rundesk service status`);
+      console.log(`  Loglar : rundesk service logs`);
       break;
     }
     case 'start':
@@ -267,14 +267,14 @@ WantedBy=multi-user.target
       console.log(`✓ ${unitName} kaldırıldı.`);
       break;
     default:
-      console.log('Kullanım: tamga-vdesktop service <install|start|stop|restart|status|logs|uninstall>');
+      console.log('Kullanım: rundesk service <install|start|stop|restart|status|logs|uninstall>');
       process.exit(1);
   }
 }
 
 function cmdPasswd(newPassword: string | undefined, flags: Record<string, string | boolean>) {
   if (!newPassword || newPassword.length < 4) {
-    console.error('Kullanım: tamga-vdesktop passwd <yeni-parola> (en az 4 karakter)');
+    console.error('Kullanım: rundesk passwd <yeni-parola> (en az 4 karakter)');
     process.exit(1);
   }
   const { config, configPath } = loadConfig(typeof flags.config === 'string' ? flags.config : undefined);
@@ -291,7 +291,7 @@ function cmdDoctor(flags: Record<string, string | boolean>) {
   const apps = appMgr.listApps().filter((a) => a.installed);
   const pwPath = findPlaywrightManagedBrowser() || findChromiumExecutable();
 
-  console.log(`\nTamgaVDesktop v${TAMGA_VERSION} — Sistem Teşhisi`);
+  console.log(`\nRunDesk v${RUNDESK_VERSION} — Sistem Teşhisi`);
   console.log(`──────────────────────────────────────────`);
   console.log(`İşletim Sistemi : ${status.distro}`);
   console.log(`Node.js         : ${process.version}`);
@@ -299,7 +299,7 @@ function cmdDoctor(flags: Record<string, string | boolean>) {
   console.log(`Dinleme Adresi  : ${config.host}:${config.port}`);
   console.log(`Veri Dizini     : ${config.dataDir}`);
   console.log(`Giriş Koruması  : ${config.auth.enabled ? `Aktif (${config.auth.username})` : 'Kapalı'}`);
-  console.log(`Yerleşik Chromium: ${pwPath ? `HAZIR (${pwPath})` : "Eksik ('tamga-vdesktop install-browser' çalıştırın)"}`);
+  console.log(`Yerleşik Chromium: ${pwPath ? `HAZIR (${pwPath})` : "Eksik ('rundesk install-browser' çalıştırın)"}`);
   console.log(`Linux GUI Motor : ${status.guiReady ? 'HAZIR (Xvfb + Openbox + FFmpeg + X11)' : `Eksik: ${status.missingDeps.join(', ')}`}`);
   console.log(`Linux Ses Motor : ${status.hasAudio ? 'HAZIR (PulseAudio)' : 'Devre Dışı'}`);
   console.log(`Kurulu Uygulama : ${apps.length > 0 ? apps.map((a) => a.name).join(', ') : 'Yok'}`);
@@ -309,7 +309,7 @@ function cmdDoctor(flags: Record<string, string | boolean>) {
 async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2));
   if (flags.version) {
-    console.log(`tamga-vdesktop v${TAMGA_VERSION}`);
+    console.log(`rundesk v${RUNDESK_VERSION}`);
     return;
   }
   if (flags.help) {
@@ -323,7 +323,7 @@ async function main() {
       const configPath = typeof flags.config === 'string' ? flags.config : undefined;
       const port = typeof flags.port === 'string' ? Number(flags.port) : undefined;
       const host = typeof flags.host === 'string' ? flags.host : undefined;
-      await startTamgaServer({ configPath, port, host });
+      await startRunDeskServer({ configPath, port, host });
       break;
     }
     case 'init':
@@ -351,6 +351,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[TamgaVDesktop] Hata:', err);
+  console.error('[RunDesk] Hata:', err);
   process.exit(1);
 });

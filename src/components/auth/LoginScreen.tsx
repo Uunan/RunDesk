@@ -11,7 +11,7 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
-  serverName = 'TamgaVDesktop',
+  serverName = 'RunDesk',
   hostname,
   version,
   onSuccess,

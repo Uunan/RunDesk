@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>TamgaVDesktop</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%2318181b'/><text x='50%25' y='54%25' text-anchor='middle' dominant-baseline='middle' fill='%23fff' font-family='sans-serif' font-size='32' font-weight='bold'>T</text></svg>" />
+    <title>RunDesk</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%2318181b'/><text x='50%25' y='54%25' text-anchor='middle' dominant-baseline='middle' fill='%23fff' font-family='sans-serif' font-size='32' font-weight='bold'>R</text></svg>" />
     <script>
       (function () {
         try {
           var dId = new URLSearchParams(location.search).get('desktop') || 'main';
-          var raw = localStorage.getItem('tamga_prefs_v1_' + dId);
+          var raw = localStorage.getItem('rundesk_prefs_v1_' + dId) || localStorage.getItem('tamga_prefs_v1_' + dId);
           if (raw) {
             var p = JSON.parse(raw);
             if (p && (p.theme === 'light' || p.theme === 'dark')) {

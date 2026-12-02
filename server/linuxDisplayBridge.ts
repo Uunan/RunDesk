@@ -479,7 +479,7 @@ export function ensureDesktopUrlHandlerShims(
         '[Desktop Entry]',
         'Version=1.0',
         'Type=Application',
-        'Name=Google Chrome (TamgaVDesktop)',
+        'Name=Google Chrome (RunDesk)',
         `Exec="${openUrlBin}" %u`,
         'StartupNotify=false',
         'Terminal=false',

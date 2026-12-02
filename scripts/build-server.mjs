@@ -48,4 +48,4 @@ for (const file of fs.readdirSync(helpersSrc)) {
   fs.chmodSync(dst, 0o755);
 }
 
-console.log('✓ TamgaVDesktop server & CLI compiled -> dist/cli.js, dist/server.js, dist/helpers/');
+console.log('✓ RunDesk server & CLI compiled -> dist/cli.js, dist/server.js, dist/helpers/');

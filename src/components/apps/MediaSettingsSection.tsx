@@ -82,7 +82,7 @@ export const MediaSettingsSection: React.FC<MediaSettingsSectionProps> = ({
           'Mikrofon Girişi',
           devices.secureContext
             ? 'Mikrofon erişimi başlatılamadı; tarayıcı iznini kontrol edin.'
-            : 'Tarayıcılar canlı mikrofon yakalamayı yalnızca HTTPS veya localhost bağlantısında açar. Linux PulseAudio sanal mikrofonu (tamga_mic) arka planda hazırlandı.',
+            : 'Tarayıcılar canlı mikrofon yakalamayı yalnızca HTTPS veya localhost bağlantısında açar. Linux PulseAudio sanal mikrofonu (rundesk_mic) arka planda hazırlandı.',
           'warning'
         );
       }

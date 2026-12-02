@@ -1001,7 +1001,7 @@ export const Taskbar: React.FC<TaskbarProps> = ({
 
           <div className="px-4 py-2.5 bg-[var(--os-sidebar)] border-t border-[var(--os-border)] flex items-center justify-between text-xs">
             <span className="text-[var(--os-text-muted)] font-medium truncate">
-              TamgaVDesktop · {currentDesktop.name}
+              RunDesk · {currentDesktop.name}
             </span>
             <div className="flex items-center gap-1">
               <button

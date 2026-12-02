@@ -62,7 +62,9 @@ function getActiveStreamEngine(propEngine?: StreamEngineMode): StreamEngineMode 
       const sp = new URLSearchParams(window.location.search).get('streamEngine');
       if (sp) chosen = sp as StreamEngineMode;
       else {
-        const ls = window.localStorage.getItem('tamga_stream_engine');
+        const ls =
+          window.localStorage.getItem('rundesk_stream_engine') ||
+          window.localStorage.getItem('tamga_stream_engine');
         if (ls) chosen = ls as StreamEngineMode;
       }
     } catch {}

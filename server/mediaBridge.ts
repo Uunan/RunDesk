@@ -42,7 +42,7 @@ export class LinuxMediaBridge {
       execSync('pactl info', { env: this.getPulseEnv(), stdio: 'ignore', timeout: 1200 });
       return true;
     } catch {
-      const pulseDir = '/tmp/tamga-pulse';
+      const pulseDir = '/tmp/rundesk-pulse';
       const pulseSock = `${pulseDir}/native`;
       const clientEnv: NodeJS.ProcessEnv = {
         ...process.env,
@@ -72,7 +72,7 @@ export class LinuxMediaBridge {
 
       try {
         execSync(
-          `pulseaudio -n --fail=false --daemonize=yes --exit-idle-time=-1 --disallow-module-loading=0 -L "module-native-protocol-unix socket=${pulseSock} auth-anonymous=1" -L "module-null-sink sink_name=tamga_default"`,
+          `pulseaudio -n --fail=false --daemonize=yes --exit-idle-time=-1 --disallow-module-loading=0 -L "module-native-protocol-unix socket=${pulseSock} auth-anonymous=1" -L "module-null-sink sink_name=rundesk_default"`,
           { env: daemonEnv, stdio: 'ignore', timeout: 4000 }
         );
       } catch {}
@@ -123,7 +123,7 @@ export class LinuxMediaBridge {
 
   public getVirtualMicName(desktopId: string): string {
     const clean = (desktopId || 'main').replace(/[^a-z0-9_]/gi, '_').slice(-16);
-    return `tamga_mic_${clean}`;
+    return `rundesk_mic_${clean}`;
   }
 
   public ensureVirtualMic(desktopId: string): { ready: boolean; sourceName: string } {
@@ -143,7 +143,7 @@ export class LinuxMediaBridge {
         }
         try { fs.unlinkSync(fifoPath); } catch {}
         execSync(
-          `pactl load-module module-pipe-source source_name=${sourceName} file=${fifoPath} rate=24000 channels=1 format=s16le source_properties=device.description=Tamga_Virtual_Microphone`,
+          `pactl load-module module-pipe-source source_name=${sourceName} file=${fifoPath} rate=24000 channels=1 format=s16le source_properties=device.description=RunDesk_Virtual_Microphone`,
           { env: this.getPulseEnv(), stdio: 'ignore', timeout: 2200 }
         );
       }
@@ -224,7 +224,7 @@ export class LinuxMediaBridge {
           execSync('modprobe videodev', { stdio: 'ignore', timeout: 2000 });
         } catch {}
         execSync(
-          'modprobe v4l2loopback devices=1 video_nr=0 card_label="Tamga_Virtual_Camera" exclusive_caps=1',
+          'modprobe v4l2loopback devices=1 video_nr=0 card_label="RunDesk_Virtual_Camera" exclusive_caps=1',
           { stdio: 'pipe', timeout: 3000 }
         );
         return true;

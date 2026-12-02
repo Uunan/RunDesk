@@ -6,10 +6,10 @@ import { createRequire } from 'node:module';
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { chromium } = require('playwright-core');
 
-const BASE = (process.env.TAMGA_URL || 'http://127.0.0.1:4800').replace(/\/$/, '');
-const USER = process.env.TAMGA_USER || 'admin';
-const PASS = process.env.TAMGA_PASS || '';
-const ART_DIR = process.env.OUT_DIR || '/tmp/tamga-verify';
+const BASE = (process.env.RUNDESK_URL || process.env.TAMGA_URL || 'http://127.0.0.1:4800').replace(/\/$/, '');
+const USER = process.env.RUNDESK_USER || process.env.TAMGA_USER || 'admin';
+const PASS = process.env.RUNDESK_PASS || process.env.TAMGA_PASS || '';
+const ART_DIR = process.env.OUT_DIR || '/tmp/rundesk-verify';
 
 function findLocalBrowser() {
   const candidates = [

@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { verifyPassword, type TamgaConfig } from './config';
+import { verifyPassword, type RunDeskConfig } from './config';
 
-const COOKIE_NAME = 'tamga_session';
+const COOKIE_NAME = 'rundesk_session';
+const LEGACY_COOKIE_NAME = 'tamga_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 interface SessionPayload {
@@ -11,10 +12,10 @@ interface SessionPayload {
 }
 
 export class AuthManager {
-  private config: TamgaConfig;
+  private config: RunDeskConfig;
   private attempts = new Map<string, { count: number; resetAt: number }>();
 
-  constructor(config: TamgaConfig) {
+  constructor(config: RunDeskConfig) {
     this.config = config;
   }
 
@@ -66,14 +67,16 @@ export class AuthManager {
   public extractCookieToken(cookieHeader?: string): string | null {
     if (!cookieHeader) return null;
     const parts = cookieHeader.split(';');
+    let legacy: string | null = null;
     for (const part of parts) {
       const idx = part.indexOf('=');
       if (idx === -1) continue;
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
       if (k === COOKIE_NAME) return decodeURIComponent(v);
+      if (k === LEGACY_COOKIE_NAME && !legacy) legacy = decodeURIComponent(v);
     }
-    return null;
+    return legacy;
   }
 
   public isRequestAuthorized(cookieHeader?: string, authHeader?: string): boolean {
@@ -120,7 +123,10 @@ export class AuthManager {
   }
 
   public clearSessionCookie(res: Response): void {
-    res.setHeader('Set-Cookie', `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+    res.setHeader('Set-Cookie', [
+      `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+      `${LEGACY_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+    ]);
   }
 
   public requireAuth = (req: Request, res: Response, next: NextFunction): void => {
